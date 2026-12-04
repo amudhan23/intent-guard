@@ -77,6 +77,20 @@ intentguard/
 └── tests/                    # policy, engine, API flow, concurrency, SDK, scorer, Slack, alerts, stats, Stripe
 ```
 
+## See it work in five minutes
+
+```bash
+intentguard serve --port 8080                 # or: docker compose up --build
+python examples/shopping_demo.py              # add --auto-approve to skip the inbox step
+```
+
+The demo plays one request — "set up my home office: a monitor and an arm from Amazon, total
+under $900" — through a shopping agent: the $249 monitor is allowed, the $549 bundle is held
+for you to approve at `/inbox`, a prompt-injected $150 gift card at a `.ru` site is denied, a
+retried order is denied by the intent budget, captures move the ledger, the receipt chain is
+exported and verified offline, one byte is changed and verification fails, and the same chain
+is shown as SAFR audit entries. The policy it publishes is in the script; edit it and rerun.
+
 ## Run it
 
 ```bash
