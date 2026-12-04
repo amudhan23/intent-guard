@@ -26,7 +26,8 @@ import yaml
 from intentguard.config import settings
 from intentguard.receipts import verify_export
 from intentguard.scorer import CachedScorer
-from intentguard.testing import DEFAULT_NOW, Clock, Harness, FakeSlack, slack_interaction
+from intentguard.testing import (DEFAULT_NOW, Clock, FakeSlack, Harness, SoftAuthenticator, passkey_register, passkey_resolve,
+                                 slack_interaction)
 from evals.stub_model import ScenarioScorer
 
 HERE = Path(__file__).resolve().parent
@@ -188,7 +189,16 @@ class Runner:
             return {}
         if kind == "publish":
             out = h.publish(overrides=spec.get("policy") or {}, version=spec.get("version"))
-            return out | {"status": out.get("status")}
+            cs = out.get("change_summary") or {}
+            return out | {"status": out.get("status"), "changes_total": cs.get("total"), "loosened": cs.get("loosened")}
+        if kind == "passkey_register":
+            refs[f"pk:{spec['approver']}"] = {"auth": passkey_register(h, spec["approver"])}
+            return {"status": 201}
+        if kind == "passkey_resolve":
+            auth = refs.get(f"pk:{spec['approver']}", {}).get("auth") or SoftAuthenticator()  # unregistered: the challenge answers 409
+            out = passkey_resolve(h, auth, self._ref(refs, "approval", spec["decision"]), spec["approver"], spec.get("resolution", "approve"),
+                                  spec.get("new_limit"))
+            return out | {"status": out["_status"]}
         if kind == "verify":
             if spec.get("publish_head", True):
                 h.c.post("/v1/receipts/heads/publish", headers=h.H)
@@ -206,7 +216,8 @@ class Runner:
             elif tamper == "signature":
                 exp["receipts"][-1]["signature"] = exp["receipts"][0]["signature"]
             res = verify_export(exp)
-            return {"ok": res.ok, "receipts": res.receipts_checked, "kinds": [r["kind"] for r in exp["receipts"]]}
+            return {"ok": res.ok, "receipts": res.receipts_checked, "kinds": [r["kind"] for r in exp["receipts"]],
+                    "approver_signatures": res.approver_signatures_checked}
         if kind == "export":
             exp = h.export()
             return {"kinds": [r["kind"] for r in exp["receipts"]], "count": len(exp["receipts"]),

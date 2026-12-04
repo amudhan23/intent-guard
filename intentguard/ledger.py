@@ -54,15 +54,39 @@ def intent_sum(session: Session, tenant_id: str, intent_id: str) -> int:
     ).scalar_one())
 
 
+def _cp_sum(session: Session, tenant_id: str, agent_id: str, counterparty: str, column, key: str) -> int:
+    return int(session.execute(
+        select(func.coalesce(func.sum(LedgerEntry.signed_amount), 0)).where(
+            LedgerEntry.tenant_id == tenant_id, LedgerEntry.agent_id == agent_id,
+            func.lower(LedgerEntry.counterparty) == counterparty.lower(), column == key
+        )
+    ).scalar_one())
+
+
+def _tenant_sum(session: Session, tenant_id: str, column, key: str) -> int:
+    return int(session.execute(
+        select(func.coalesce(func.sum(LedgerEntry.signed_amount), 0)).where(LedgerEntry.tenant_id == tenant_id, column == key)
+    ).scalar_one())
+
+
 def ledger_snapshot(session: Session, tenant_id: str, agent_id: str, keys: tuple[str, str, str],
-                    intent_id: Optional[str]) -> LedgerSnapshot:
+                    intent_id: Optional[str], counterparty: Optional[str] = None, tenant_wide: bool = False) -> LedgerSnapshot:
     day, week, month = keys
-    return LedgerSnapshot(
+    snap = dict(
         used_day=_window_sum(session, tenant_id, agent_id, LedgerEntry.window_day, day),
         used_week=_window_sum(session, tenant_id, agent_id, LedgerEntry.window_week, week),
         used_month=_window_sum(session, tenant_id, agent_id, LedgerEntry.window_month, month),
         used_intent=intent_sum(session, tenant_id, intent_id) if intent_id else 0,
     )
+    if counterparty:
+        snap.update(used_cp_day=_cp_sum(session, tenant_id, agent_id, counterparty, LedgerEntry.window_day, day),
+                    used_cp_week=_cp_sum(session, tenant_id, agent_id, counterparty, LedgerEntry.window_week, week),
+                    used_cp_month=_cp_sum(session, tenant_id, agent_id, counterparty, LedgerEntry.window_month, month))
+    if tenant_wide:
+        snap.update(used_tenant_day=_tenant_sum(session, tenant_id, LedgerEntry.window_day, day),
+                    used_tenant_week=_tenant_sum(session, tenant_id, LedgerEntry.window_week, week),
+                    used_tenant_month=_tenant_sum(session, tenant_id, LedgerEntry.window_month, month))
+    return LedgerSnapshot(**snap)
 
 
 def totals(session: Session, tenant_id: str, agent_id: str, now: datetime, tz: str) -> dict:

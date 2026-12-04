@@ -12,9 +12,10 @@ from fastapi import Depends, FastAPI, Form, Header, HTTPException, Query, Reques
 from fastapi.responses import HTMLResponse, JSONResponse
 from sqlalchemy.orm import sessionmaker
 
-from .. import alerts, journal, service, slack, stats
+from .. import alerts, journal, passkeys, service, slack, stats
 from ..config import settings
 from .dashboard import DASHBOARD_HTML
+from .inbox import INBOX_HTML
 from ..db import get_sessionmaker, init_db
 from ..engine import ActionIn
 from ..ledger import totals
@@ -253,9 +254,18 @@ def create_app(database_url: Optional[str] = None, start_workers: bool = False, 
         t = now()
         with SessionLocal() as s, s.begin():
             out = service.publish_policy(s, p.tenant_id, version, p.key_id, t)
+        cs = out.get("change_summary") or {}
+        loosened = f"; loosens {', '.join(cs['loosened'])}" if cs.get("loosened") else ""
         alerts.fire(SessionLocal, app.state.slack_factory, p.tenant_id, "policy_published", f"v{version}",
-                    f"Policy version {version} published ({out.get('hash', '')[:19]}…) by {p.key_id}", {"version": version}, t)
+                    f"Policy version {version} published ({out.get('hash', '')[:19]}…) by {p.key_id}: "
+                    f"{cs.get('total', 0)} change(s) from v{out.get('from_version')}{loosened}", {"version": version, "changes": cs}, t)
         return out
+
+    @app.get("/v1/policies/{version}/diff")
+    def policy_diff(version: int, against: Optional[str] = None, p: Principal = Depends(principal)):
+        p.require("read")
+        with SessionLocal() as s:
+            return service.policy_diff(s, p.tenant_id, version, against)
 
     @app.get("/v1/policies")
     def list_policies(p: Principal = Depends(principal)):
@@ -328,18 +338,90 @@ def create_app(database_url: Optional[str] = None, start_workers: bool = False, 
         with SessionLocal() as s:
             return {"approvals": service.list_open_approvals(s, p.tenant_id)}
 
+    def _host(request: Request) -> str:
+        return request.headers.get("x-forwarded-host") or request.headers.get("host") or "localhost"
+
     @app.post("/v1/approvals/{approval_id}/resolve")
-    def resolve_approval(approval_id: str, body: S.ResolveCreate, p: Principal = Depends(principal)):
+    def resolve_approval(approval_id: str, body: S.ResolveCreate, request: Request, p: Principal = Depends(principal)):
         p.require("approve")
         if not p.approver_id:
             raise HTTPException(403, {"code": "forbidden", "message": "this key carries no approver identity"})
         t = now()
+        approver_signature = None
+        if body.passkey is not None:
+            try:
+                with SessionLocal() as s, s.begin():
+                    approver_signature = passkeys.verify_resolution_assertion(s, p.tenant_id, p.approver_id, body.passkey, _host(request),
+                                                                              request.headers.get("origin"), t)
+            except passkeys.PasskeyError as e:
+                raise ServiceError(403, "bad_passkey_assertion", str(e))
         with SessionLocal() as s, s.begin():
-            resp = service.resolve(s, p.tenant_id, approval_id, p.approver_id, body.resolution, body.new_limit, body.channel, t)
+            resp = service.resolve(s, p.tenant_id, approval_id, p.approver_id, body.resolution, body.new_limit, body.channel, t,
+                                   approver_signature=approver_signature)
         slack.refresh_message(SessionLocal, app.state.slack_factory, approval_id, t)
         if resp.get("result") == "rejected_resolution":
             raise ServiceError(403, "rejected_resolution", resp.get("error", "rejected"))
         return resp
+
+    # ------------------------------------------------------------------ passkeys (v2) and the web inbox
+
+    @app.get("/inbox", response_class=HTMLResponse)
+    def inbox():
+        return HTMLResponse(INBOX_HTML)
+
+    @app.post("/v1/passkeys/register/options")
+    def passkey_register_options(request: Request, p: Principal = Depends(principal)):
+        p.require("approve")
+        if not p.approver_id:
+            raise HTTPException(403, {"code": "forbidden", "message": "this key carries no approver identity"})
+        with SessionLocal() as s, s.begin():
+            return passkeys.registration_options(s, p.tenant_id, p.approver_id, _host(request), now())
+
+    @app.post("/v1/passkeys/register/verify", status_code=201)
+    def passkey_register_verify(body: S.PasskeyRegisterVerify, request: Request, p: Principal = Depends(principal)):
+        p.require("approve")
+        t = now()
+        try:
+            with SessionLocal() as s, s.begin():
+                out = passkeys.register(s, p.tenant_id, p.approver_id, body.credential, _host(request), request.headers.get("origin"), body.label, t)
+                service.enqueue_event(s, p.tenant_id, "passkey.registered", out, t)
+        except passkeys.PasskeyError as e:
+            raise ServiceError(400, "bad_passkey_registration", str(e))
+        return out
+
+    @app.get("/v1/passkeys")
+    def passkey_list(approver_id: Optional[str] = None, p: Principal = Depends(principal)):
+        p.require("read")
+        with SessionLocal() as s:
+            return {"keys": passkeys.list_keys(s, p.tenant_id, approver_id)}
+
+    @app.delete("/v1/passkeys/{key_id}")
+    def passkey_revoke(key_id: str, p: Principal = Depends(principal)):
+        p.require("admin")
+        with SessionLocal() as s, s.begin():
+            from ..db.models import ApproverKey
+            k = s.get(ApproverKey, key_id)
+            if k is None or k.tenant_id != p.tenant_id:
+                raise ServiceError(404, "not_found", "key not found")
+            k.revoked = True
+        return {"revoked": key_id}
+
+    @app.post("/v1/approvals/{approval_id}/passkey/challenge")
+    def passkey_challenge(approval_id: str, body: S.PasskeyChallengeCreate, request: Request, p: Principal = Depends(principal)):
+        p.require("approve")
+        if not p.approver_id:
+            raise HTTPException(403, {"code": "forbidden", "message": "this key carries no approver identity"})
+        with SessionLocal() as s, s.begin():
+            from ..db.models import Approval
+            ap = s.get(Approval, approval_id)
+            if ap is None or ap.tenant_id != p.tenant_id:
+                raise ServiceError(404, "not_found", "approval not found")
+            exception = {"per_transaction": body.new_limit} if body.new_limit is not None else None
+            try:
+                return passkeys.resolution_challenge(s, p.tenant_id, ap.id, ap.decision_id, p.approver_id, body.resolution, exception,
+                                                     _host(request), now())
+            except passkeys.PasskeyError as e:
+                raise ServiceError(409, "no_passkey", str(e))
 
     # ------------------------------------------------------------------ receipts, ledger, heads
 

@@ -24,6 +24,7 @@ from .db.models import (
 from .engine import ActionIn, EvalContext, IntentSnap, evaluate, window_keys
 from .policy import Policy, PolicyValidationError, load_policy, policy_hash
 from .policy.loader import policy_dict
+from .policydiff import diff_bodies, render, summarize
 from .receipts import append_receipt, iso, lock_tenant, public_keys, publish_head
 from .scorer import CachedScorer, ScorerResult, build_payload, redact
 
@@ -123,8 +124,34 @@ def publish_policy(s: Session, tenant_id: str, version: int, by: str, now: datet
     row.status, row.published_by, row.published_at = "published", by, now
     for agent_id in pol.agents:
         L.lock_agent(s, tenant_id, agent_id)  # creates the row
-    enqueue_event(s, tenant_id, "policy.published", {"version": version, "hash": row.hash, "published_by": by}, now)
-    return policy_summary(row)
+    prev = s.execute(select(PolicyVersion).where(PolicyVersion.tenant_id == tenant_id, PolicyVersion.status == "published",
+                                                 PolicyVersion.version < version).order_by(PolicyVersion.version.desc())).scalars().first()
+    changes = diff_bodies(prev.body if prev else None, row.body)
+    summary = summarize(changes)
+    enqueue_event(s, tenant_id, "policy.published", {"version": version, "hash": row.hash, "published_by": by,
+                                                      "from_version": prev.version if prev else None, "changes": summary}, now)
+    return policy_summary(row) | {"from_version": prev.version if prev else None, "changes": changes, "change_summary": summary}
+
+
+def policy_diff(s: Session, tenant_id: str, version: int, against: Optional[str]) -> dict:
+    """v2: changes from `against` (a version number, or 'active'/'previous') to `version`."""
+    row = s.execute(select(PolicyVersion).where(PolicyVersion.tenant_id == tenant_id, PolicyVersion.version == version)).scalar_one_or_none()
+    if row is None:
+        raise ServiceError(404, "not_found", f"policy version {version} not found")
+    base = None
+    if against in (None, "previous"):
+        base = s.execute(select(PolicyVersion).where(PolicyVersion.tenant_id == tenant_id, PolicyVersion.status == "published",
+                                                     PolicyVersion.version < version).order_by(PolicyVersion.version.desc())).scalars().first()
+    elif against == "active":
+        base = s.execute(select(PolicyVersion).where(PolicyVersion.tenant_id == tenant_id, PolicyVersion.status == "published")
+                         .order_by(PolicyVersion.version.desc())).scalars().first()
+    else:
+        base = s.execute(select(PolicyVersion).where(PolicyVersion.tenant_id == tenant_id, PolicyVersion.version == int(against))).scalar_one_or_none()
+        if base is None:
+            raise ServiceError(404, "not_found", f"policy version {against} not found")
+    changes = diff_bodies(base.body if base else None, row.body)
+    return {"from_version": base.version if base else None, "to_version": version, "changes": changes,
+            "summary": summarize(changes), "text": render(changes)}
 
 
 def policy_summary(row: PolicyVersion) -> dict:
@@ -219,7 +246,8 @@ def decision_response(s: Session, d: Decision, replay: bool = False) -> dict:
     if approval is not None:
         out["approval"] = {"id": approval.id, "status": approval.status, "tier": approval.tier,
                            "approvals_required": approval.approvals_required, "eligible": approval.eligible,
-                           "resolutions": [{k: v for k, v in r.items() if k != "signature"} for r in approval.resolutions],
+                           "resolutions": [{**{k: v for k, v in r.items() if k not in ("signature", "approver_signature")},
+                                            "passkey_signed": bool(r.get("approver_signature"))} for r in approval.resolutions],
                            "expires_at": iso(approval.expires_at)}
     return out
 
@@ -254,7 +282,14 @@ def decide(s: Session, tenant_id: str, a: ActionIn, now: datetime, scorer: Optio
     else:
         keys = window_keys(now, eff.timezone)
         dup_window = eff.policy.duplicates.window_minutes if eff.policy.duplicates else 0
-        ledger_snap = L.ledger_snapshot(s, tenant_id, a.agent_id, keys, a.intent_id if intent_row is not None else None)
+        if pol.tenant_budgets is not None:
+            # A tenant-wide budget serializes the tenant's decisions: take the tenant lock now, in order
+            # (agent -> intent -> tenant), so the tenant-wide sums cannot move under us.
+            tenant = lock_tenant(s, tenant_id)
+        b = eff.policy.budgets
+        ledger_snap = L.ledger_snapshot(s, tenant_id, a.agent_id, keys, a.intent_id if intent_row is not None else None,
+                                        counterparty=a.counterparty if (b.per_counterparty or b.counterparty_limits) else None,
+                                        tenant_wide=pol.tenant_budgets is not None)
         hist = L.history_snapshot(s, tenant_id, a.agent_id, now, keys, a.intent_id if intent_row is not None else None,
                                   max(dup_window, 1), eff.policy.counterparties.allow)
         ctx = EvalContext(action=a, agent=eff, policy=pol, now=now, intent=intent_snap,
@@ -397,7 +432,7 @@ def list_open_approvals(s: Session, tenant_id: str) -> list[dict]:
 
 
 def resolve(s: Session, tenant_id: str, approval_id: str, approver_id: str, resolution: str, new_limit: Optional[int],
-            channel: str, now: datetime) -> dict:
+            channel: str, now: datetime, approver_signature: Optional[dict] = None) -> dict:
     if resolution not in ("approve", "deny"):
         raise ServiceError(422, "bad_resolution", "resolution must be approve or deny")
     ap0 = s.get(Approval, approval_id)
@@ -435,10 +470,20 @@ def resolve(s: Session, tenant_id: str, approval_id: str, approver_id: str, reso
         return reject(f"{approver_id} has already resolved this approval")
     if ap.approvals_required == 1 and approver.max_amount is not None and approver.max_amount < d.amount:
         return reject(f"{approver_id} may approve alone only up to {approver.max_amount}")
+    needs_passkey = approver.passkey_required or (pol.rules.passkey_required_over is not None and d.amount > pol.rules.passkey_required_over)
+    if needs_passkey and not approver_signature:
+        return reject(f"a passkey-signed resolution is required for {approver_id} on this amount")
+    exception = {"per_transaction": new_limit} if new_limit is not None else None
+    if approver_signature:
+        want = (approver_signature.get("content") or {})
+        if want.get("approval_id") != ap.id or want.get("resolution") != resolution or want.get("exception") != exception \
+                or want.get("approver_id") != approver_id:
+            return reject("the passkey signature covers a different resolution")
 
     signed = {"decision_id": d.id, "approver_id": approver_id, "resolution": resolution, "resolved_at": iso(now)}
-    rec = {**signed, "channel": channel, "exception": ({"per_transaction": new_limit} if new_limit is not None else None),
-           "signature": sign(tenant.signing_private_b64, sha256_hex(signed).encode())}
+    rec = {**signed, "channel": channel, "exception": exception,
+           "signature": sign(tenant.signing_private_b64, sha256_hex(signed).encode()),
+           "approver_signature": approver_signature}
     ap.resolutions = list(ap.resolutions) + [rec]
     result = "recorded"
     if resolution == "deny":
@@ -470,6 +515,7 @@ def resolve(s: Session, tenant_id: str, approval_id: str, approver_id: str, reso
             result = "recorded_needs_covering_approver"
     append_receipt(s, tenant, "resolution", now, d.id, {"approval_id": ap.id, **{k: v for k, v in rec.items() if k != "signature"},
                                                        "resolution_signature": rec["signature"], "result": result,
+                                                       "passkey_signed": bool(approver_signature),
                                                        "approvals_so_far": len([r for r in ap.resolutions if r["resolution"] == "approve"]),
                                                        "approvals_required": ap.approvals_required},
                    agent_id=d.agent_id, intent_id=d.intent_id, counterparty=d.counterparty)
@@ -587,9 +633,10 @@ def export_receipts(s: Session, tenant_id: str, now: datetime, since: Optional[d
                         iso(r.created_at), r.hash])
         return buf.getvalue()
     complete = (not filtered) and head is not None and rows and rows[-1].seq == head.seq
+    from .passkeys import list_keys
     return {"format": "intentguard-export/1", "tenant": tenant_id, "exported_at": iso(now), "complete": bool(complete),
             "filtered": filtered, "public_keys": public_keys(tenant), "head": head.body if head else None,
-            "receipts": [r.body for r in rows]}
+            "approver_keys": list_keys(s, tenant_id), "receipts": [r.body for r in rows]}
 
 
 def list_heads(s: Session, tenant_id: str) -> list[dict]:

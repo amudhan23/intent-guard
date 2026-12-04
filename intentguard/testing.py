@@ -10,6 +10,16 @@ from typing import Any, Optional
 
 import yaml
 from fastapi.testclient import TestClient
+import hashlib
+import json
+import os
+import struct
+
+import cbor2
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
+
+from .passkeys import b64u
 
 from .api.app import create_app
 from .config import settings
@@ -194,3 +204,56 @@ def slack_interaction(h: "Harness", payload: dict, secret: str, bad_signature: b
     sig = "v0=" + hmac.new((secret if not bad_signature else "nope").encode(), f"v0:{ts}:{body}".encode(), hashlib.sha256).hexdigest()
     return h.c.post("/slack/interactions", content=body,
                     headers={"x-slack-signature": sig, "x-slack-request-timestamp": ts, "content-type": "application/x-www-form-urlencoded"})
+
+
+RP, ORIGIN = "testserver", "https://testserver"
+
+
+class SoftAuthenticator:
+    """A minimal P-256 WebAuthn authenticator: none attestation, UP+UV flags, monotonic counter."""
+
+    def __init__(self):
+        self.key = ec.generate_private_key(ec.SECP256R1())
+        self.cred_id = os.urandom(16)
+        self.counter = 0
+
+    def _cose(self) -> bytes:
+        n = self.key.public_key().public_numbers()
+        return cbor2.dumps({1: 2, 3: -7, -1: 1, -2: n.x.to_bytes(32, "big"), -3: n.y.to_bytes(32, "big")})
+
+    def register(self, options: dict) -> dict:
+        cdj = json.dumps({"type": "webauthn.create", "challenge": options["challenge"], "origin": ORIGIN, "crossOrigin": False}).encode()
+        auth = hashlib.sha256(RP.encode()).digest() + bytes([0x45]) + struct.pack(">I", self.counter) + bytes(16) \
+            + struct.pack(">H", len(self.cred_id)) + self.cred_id + self._cose()
+        att = cbor2.dumps({"fmt": "none", "attStmt": {}, "authData": auth})
+        return {"id": b64u(self.cred_id), "rawId": b64u(self.cred_id), "type": "public-key",
+                "response": {"clientDataJSON": b64u(cdj), "attestationObject": b64u(att)}}
+
+    def sign(self, options: dict, origin: str = ORIGIN) -> dict:
+        self.counter += 1
+        cdj = json.dumps({"type": "webauthn.get", "challenge": options["challenge"], "origin": origin, "crossOrigin": False}).encode()
+        auth = hashlib.sha256(RP.encode()).digest() + bytes([0x05]) + struct.pack(">I", self.counter)
+        sig = self.key.sign(auth + hashlib.sha256(cdj).digest(), ec.ECDSA(hashes.SHA256()))
+        return {"id": b64u(self.cred_id), "rawId": b64u(self.cred_id), "type": "public-key",
+                "response": {"clientDataJSON": b64u(cdj), "authenticatorData": b64u(auth), "signature": b64u(sig), "userHandle": None}}
+
+
+
+def passkey_register(h: "Harness", approver: str) -> "SoftAuthenticator":
+    H = h.approver_headers(approver)
+    auth = SoftAuthenticator()
+    opts = h.c.post("/v1/passkeys/register/options", headers=H).json()
+    r = h.c.post("/v1/passkeys/register/verify", json={"credential": auth.register(opts), "label": "eval"}, headers=H)
+    r.raise_for_status()
+    return auth
+
+
+def passkey_resolve(h: "Harness", auth: "SoftAuthenticator", approval_id: str, approver: str, resolution: str = "approve",
+                    new_limit=None) -> dict:
+    H = h.approver_headers(approver)
+    ch = h.c.post(f"/v1/approvals/{approval_id}/passkey/challenge", json={"resolution": resolution, "new_limit": new_limit}, headers=H)
+    if ch.status_code != 200:
+        return ch.json() | {"_status": ch.status_code}
+    r = h.c.post(f"/v1/approvals/{approval_id}/resolve", json={"resolution": resolution, "new_limit": new_limit, "channel": "web",
+                                                                "passkey": auth.sign(ch.json()["options"])}, headers=H)
+    return r.json() | {"_status": r.status_code}
