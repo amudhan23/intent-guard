@@ -43,6 +43,9 @@ class Tenant(Base):
     slack_bot_token: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     slack_channel: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     alert_deny_rate_threshold: Mapped[int] = mapped_column(Integer, default=10)  # denies in 5 minutes per agent
+    # v2.1: Stripe Issuing real-time authorization. Secrets of the endpoints Stripe signs with (one per endpoint).
+    stripe_webhook_secrets: Mapped[list] = mapped_column(JSONT, default=list)
+    stripe_default_agent: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
     created_at: Mapped[datetime] = mapped_column(TS)
 
 
@@ -154,6 +157,7 @@ class Decision(Base):
     amount: Mapped[int] = mapped_column(BigInteger)
     action_type: Mapped[str] = mapped_column(String(16))
     booking_dates: Mapped[Optional[list]] = mapped_column(JSONT, nullable=True)
+    timing: Mapped[Optional[dict]] = mapped_column(JSONT, nullable=True)  # v2.1: elapsed ms per stage (SAFR audit entry)
 
 
 Index("ix_decisions_agent_day", Decision.tenant_id, Decision.agent_id, Decision.window_day)

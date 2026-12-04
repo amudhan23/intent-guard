@@ -9,7 +9,8 @@ from the PRD v2: Phases 1–3 as section 9 defines them.
 | 2 — humans and ops | Slack inbox (Block Kit holds, Approve / Deny / Approve-with-limit, signing-secret verification, approver mapping from the policy's `slack:U…` channels, message updates on resolve and expiry), API resolution with approver tokens, one-time exceptions, freeze, webhooks, alerts (budget 80/100%, hold half-timeout, pending expiring, deny spike, policy published, freeze set), ledger CLI and CSV export |
 | 3 — proof and partners | Risk scorer (advisory only, redacted input, timeout, per-action cache, off by default, Anthropic API or a self-hosted endpoint), stats API + dashboard v0, Stripe Issuing test-mode adapter in the SDK, TypeScript SDK, 150-scenario eval suite |
 
-| v2 (this branch) | Per-counterparty caps and named vendor limits, tenant-wide budgets, policy diff on publish with loosening detection, passkey-signed approvals (WebAuthn) verified offline by `verify`, and a web inbox at `/inbox` |
+| v2 | Per-counterparty caps and named vendor limits, tenant-wide budgets, policy diff on publish with loosening detection, passkey-signed approvals (WebAuthn) verified offline by `verify`, and a web inbox at `/inbox` |
+| v2.1 (this branch) | Stripe Issuing real-time authorization webhook (IntentGuard decides inside Stripe's two-second callback; no SDK call), the MAS SAFR v1.1 mapping page at `/safr` with a SAFR-shaped audit export, and a hosted deployment (Fly.io config, production start-up checks, smoke test) |
 
 Still not built, by choice (see the analysis in DECISIONS.md, entries 33–34): trading semantics
 (exposure, drawdown, sells), proxy mode (req-guard), the EVM adapter, on-chain anchoring, the
@@ -27,7 +28,7 @@ policy editor. See `DECISIONS.md` for every assumption made.
 | With the scorer | adds the scorer's own latency, bounded by `timeout_ms` (800 ms default) | p95 < 1.5 s |
 | Concurrency: 100 parallel decisions against one $1,000 budget | exactly 10 allows, $1,000 reserved | never more than $1,000 |
 | Receipts | every decision, resolution, settlement, exception and fail-closed event has one; `verify` passes on a fresh export and fails after a one-byte change, a dropped receipt, a renumbered receipt, or a swapped signature | same |
-| Tests | 91 Python tests pass; 5 TypeScript unit tests pass; TS e2e passes against a live server | the 65 prototype tests live in `prototype/` |
+| Tests | 119 Python tests pass; 5 TypeScript unit tests pass; TS e2e passes against a live server | the 65 prototype tests live in `prototype/` |
 | Passkey approvals | registered and used in real Chromium (virtual authenticator); the browser-made assertion verifies offline | — |
 
 Reproduce: `python -m evals.harness --set all`, `python -m evals.latency --publish`, `pytest`, `cd sdk-ts && npm test`.
@@ -96,7 +97,71 @@ Environment: `IG_DATABASE_URL`, `IG_BOOTSTRAP_TOKEN` (may create tenants; compos
 `dev-bootstrap-token`), `IG_JOURNAL_PATH` (fail-closed journal), `IG_WORKER_INTERVAL`,
 `IG_CHAIN_HEAD_INTERVAL`, `IG_SLACK_SIGNING_SECRET` (the Slack app's signing secret),
 `IG_SCORER_API_KEY` / `IG_SCORER_MODEL` / `IG_SCORER_BASE_URL` (risk scorer backend; unset =
-no scorer), and `IG_FAKE_NOW` (development only: pins the clock).
+no scorer), `IG_RP_ID` / `IG_ORIGINS` (pin WebAuthn to your host; required in production),
+`IG_ENV` (`production` turns on the start-up checks), `DATABASE_URL` (accepted when
+`IG_DATABASE_URL` is unset), and `IG_FAKE_NOW` (development only: pins the clock; production
+refuses to start with it).
+
+## v2.1: Stripe Issuing real-time authorization webhook
+
+Stripe Issuing asks a synchronous webhook before it approves a card authorization and waits two
+seconds. Point that endpoint at IntentGuard and every card a team already issues gets the full
+chain — policy, intents, budgets, holds, receipts — with no change to the agent's code:
+
+```
+Stripe Dashboard → Issuing → Real-time authorizations → https://<host>/stripe/<tenant>/issuing
+                 → set the webhook timeout behaviour to "decline"
+Stripe Dashboard → Webhooks → same URL for issuing_transaction.created, issuing_authorization.updated
+PUT /v1/tenant/stripe  {"webhook_secrets": ["whsec_…", "whsec_…"], "default_agent": "card-bot"}
+```
+
+How an authorization becomes an action: `card.metadata.intentguard_agent` (or the tenant's
+`default_agent`) → agent; `intentguard_intent` → intent; `pending_request.amount` → amount;
+merchant URL or name, normalized → counterparty; the authorization id → idempotency key. The
+answer is `{"approved": true|false, "metadata": {intentguard_decision, intentguard_outcome,
+intentguard_reason}}` with the `Stripe-Version` header echoed. Every request is checked against
+the configured signing secrets (`Stripe-Signature`, 300 s tolerance; several secrets allowed so
+rotation is a no-op).
+
+- **allow** → approved, amount reserved, authorization id recorded as a rail reference
+- **deny** → declined with the rules that fired in the metadata
+- **hold** → declined now (Stripe cannot wait for a human); the approval goes to Slack and `/inbox`
+  as usual. When it is approved, the next authorization within 30 minutes for the same agent,
+  merchant and amount is attached to that decision and approved (`matched_approved_hold`). A
+  denied or expired hold matches nothing.
+- **dry-run agent** → approved, with the outcome the chain would have enforced in the metadata
+- **store unreachable, or any error** → declined within the deadline, journaled, backfilled as a
+  `fail_closed` receipt; capture events during an outage get a 503 so Stripe retries them
+- `issuing_transaction.created` (capture / refund) and `issuing_authorization.updated`
+  (reversed) become settlement reports on the matching decision, so the ledger moves from
+  reserved to captured without anyone calling `report`.
+
+Cards the SDK adapter creates carry `intentguard_decision` in their metadata after `set_limit`,
+so a team using both the SDK and the webhook does not get a second decision for the same spend:
+the authorization is attached to the decision the SDK already made (`matched_sdk_decision`).
+
+## v2.1: MAS SAFR mapping and export
+
+`GET /safr` and `docs/SAFR.md` map the Monetary Authority of Singapore's *Safeguards for Agentic
+Finance at Runtime* (v1.1, October 2026) onto IntentGuard line by line — Agent Identity,
+Controls Repository, Disposition Engine, Audit Log, Governance Envelope, the four dispositions —
+with the gaps stated. `GET /v1/receipts/export?format=safr` returns the receipt chain as SAFR
+audit-log entries (envelope: action, action trace, context metadata; mandate checked; rules
+applied; basis; time elapsed per stage and per human review; oversight events; execution;
+integrity) over the same signed receipts, so `intentguard verify` checks it offline and also
+checks that every entry matches its receipt. The decision receipt now carries `timing_ms` and
+`ledger_remaining`. IntentGuard is not affiliated with MAS; SAFR is a reference model, not a
+certification.
+
+## v2.1: hosted deployment
+
+`fly.toml` + `deploy/fly.md` deploy one always-on machine behind Fly's TLS with Fly Postgres and
+a volume for the fail-closed journal; `deploy/smoke.sh` proves a deployment (tenant, policy,
+allow/deny/hold/approve, export verified offline, pages, pinned passkey RP id). With
+`IG_ENV=production` the server refuses to start on the development bootstrap token, a set
+`IG_FAKE_NOW`, unpinned or non-https passkey origins, a journal in the working directory, or a
+local database (`intentguard check` prints the same list). `DATABASE_URL` from Fly Postgres or
+Railway is accepted as-is. The Stripe adapter remains test-mode only in this release.
 
 ## v2: counterparty and tenant budgets
 
@@ -358,6 +423,10 @@ Slack and a scenario-driven scorer stub.
 | `GET /v1/ledger/{agent_id}` | read | Captured, pending, held per window |
 | `POST /v1/webhooks` | admin | `decision.created`, `approval.resolved`, `policy.published`, `chain_head.published`, `budget.threshold` |
 | `POST /v1/sync` | decide | Upload a degraded-mode journal |
+| `PUT /v1/tenant/stripe` | admin | Stripe webhook signing secrets and the default agent for untagged cards (v2.1) |
+| `POST /stripe/{tenant_id}/issuing` | `Stripe-Signature` | Stripe Issuing real-time authorization and follow-up events (v2.1) |
+| `GET /v1/receipts/export?format=safr` | read | The receipt chain as SAFR audit-log entries (v2.1) |
+| `GET /safr` | — | The SAFR mapping page (v2.1) |
 | `POST /v1/workers/run?heads=true` | admin | Run every worker once (the loop runs them on a schedule) |
 | `PUT /v1/tenant/slack` | admin | Bot token and channel for the Slack inbox |
 | `POST /slack/interactions` | Slack signature | Button presses and modal submissions from Slack |

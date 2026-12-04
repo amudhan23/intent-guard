@@ -148,3 +148,47 @@ is cheap to reverse; none changes the API shape.
 39. **Policy "loosening" is a heuristic** (raised or removed limits, wider allow lists, shorter
     deny lists, on_exceed to hold, scorer off). It is there to make a reviewer look, not to
     block a publish; a publish that loosens still succeeds.
+40. **A held card authorization is declined, not stalled.** Stripe gives the endpoint two seconds
+    and a human cannot answer in two seconds, so a hold answers `approved: false` and the approval
+    proceeds through the normal channels. The approved hold is then honoured for one retry within
+    30 minutes for the same agent, merchant and amount. This is the one place a prior
+    authorization carries forward (SAFR says it should not); it is bounded, single-use, recorded
+    as `matched_approved_hold`, and the alternative — asking the agent to retry with an SDK call
+    — is exactly the integration the webhook exists to remove.
+41. **The webhook fails closed before the signature check.** If Postgres is down the signing
+    secrets cannot be read, and a 5xx or a timeout would hand the decision to Stripe's timeout
+    setting. An unverified request therefore still gets `{"approved": false}` for an
+    authorization request (a decline is harmless to a forger and safe for the cardholder) and a
+    503 for everything else, so Stripe retries captures later. The deploy guide tells operators
+    to set Stripe's timeout behaviour to decline as well; belt and braces.
+42. **The merchant is the counterparty.** Stripe's `merchant_data.url` when present, else a
+    slug of the name. Network ids vary per terminal and names vary per acquirer, so counterparty
+    policies for cards should prefer globs (`*.amazon.com`) and categories over exact names.
+43. **The SDK tags the card with the decision it is about to spend.** Without that, a team running
+    both the SDK path and the webhook would reserve twice. The tag is single-use (consumed when an
+    `authorized` rail reference exists), checked against agent, state and amount, and ignored when
+    stale, so it can only attach an authorization to a decision that already allowed that spend.
+44. **The SAFR export is a view, not a second log.** Entries are derived from the same receipts and
+    carry the receipt hash, signature and key id; the export also ships the raw receipts, keys
+    and head so `verify` runs unchanged and additionally checks that every entry points at a
+    receipt it matches. There is no separate SAFR signature to trust.
+45. **Dispositions map 1:1 except Observe.** deny → Deny, hold → Escalate, allow → Auto-Execute,
+    and *any* outcome from an agent in dry-run → Observe (with the outcome the chain would have
+    enforced). A fail-closed decision is a Deny with `fail_closed` as the specific reason. Timing
+    per stage and per human review was added to the decision receipt and the export because the
+    paper asks for "the time elapsed at each stage" and we had been measuring it without recording it.
+46. **The mapping names its gaps.** Agent Identity is the integrator's API key plus a policy agent
+    id, not a per-agent credential; retention is a setting without a purge job; escalation to a
+    senior reviewer on timeout is not automatic. The page says so because a buyer reading SAFR will
+    check, and a mapping that claims everything is a mapping nobody trusts.
+47. **Production is an explicit mode.** `IG_ENV=production` refuses to start on the development
+    bootstrap token, on `IG_FAKE_NOW`, on unpinned or http passkey origins, on a journal in the
+    working directory, or on a local database. Without pinned origins the WebAuthn verifier
+    accepts the request's own `Origin` header, which is fine on a laptop and wrong on the internet;
+    the check exists so the wrong configuration cannot be deployed quietly.
+48. **One always-on machine, Fly.io.** Chosen over Railway for the explicit `auto_stop_machines`
+    control (Stripe's two-second window does not survive a cold start), attached Postgres with
+    daily snapshots, and per-machine volumes for the journal. Railway works the same way and the
+    guide says how. The health check reports 200 while the store is down on purpose: a
+    fail-closed instance has to stay reachable to decline.
+

@@ -1,0 +1,59 @@
+# IntentGuard on Fly.io. See deploy/fly.md for the walk-through.
+#
+#   fly launch --copy-config --no-deploy      # once; pick a name and region, keep this file
+#   fly postgres create / fly postgres attach # the ledger
+#   fly volumes create igdata --size 1        # the fail-closed journal
+#   fly secrets set ...                       # bootstrap token, passkey origins, Slack, scorer
+#   fly deploy
+#
+# One machine, always on: Stripe's real-time authorization gives the endpoint two seconds, so the
+# app must not be stopped for cold starts. TLS is terminated at Fly's edge and forced.
+
+app = "intentguard"            # change to your app name (also in IG_RP_ID / IG_ORIGINS secrets)
+primary_region = "iad"         # pick the region closest to Stripe's webhook origin (US) and your approvers
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  IG_ENV = "production"
+  IG_JOURNAL_PATH = "/data/ig-failclosed.journal"
+  IG_WORKER_INTERVAL = "15"
+  IG_CHAIN_HEAD_INTERVAL = "3600"
+  IG_SCORER_MODEL = "claude-haiku-5-5"
+  IG_SCORER_BASE_URL = "https://api.anthropic.com"
+  # Secrets (never here): IG_BOOTSTRAP_TOKEN, IG_RP_ID, IG_ORIGINS, IG_SLACK_SIGNING_SECRET,
+  # IG_SCORER_API_KEY, DATABASE_URL (set by `fly postgres attach`).
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "off"     # a stopped machine cannot answer Stripe inside two seconds
+  auto_start_machines = true
+  min_machines_running = 1
+  processes = ["app"]
+
+  [http_service.concurrency]
+    type = "requests"
+    soft_limit = 200
+    hard_limit = 400
+
+  [[http_service.checks]]
+    grace_period = "15s"
+    interval = "15s"
+    method = "GET"
+    path = "/healthz"
+    timeout = "5s"
+
+[mounts]
+  source = "igdata"
+  destination = "/data"
+  initial_size = "1gb"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"
+  processes = ["app"]
+
+[processes]
+  app = "intentguard serve --host 0.0.0.0 --port 8080"

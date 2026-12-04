@@ -37,6 +37,8 @@ class FakeStripe:
             @staticmethod
             def modify(cid, **p):
                 fs.limits[cid] = p["spending_controls"]["spending_limits"][0]["amount"]
+                if "metadata" in p:
+                    fs.cards[cid]["metadata"] = {**fs.cards[cid].get("metadata", {}), **p["metadata"]}
                 fs.calls.append(("card.modify", cid, fs.limits[cid]))
                 return {"id": cid}
 
@@ -83,6 +85,7 @@ def test_card_per_agent_limit_equals_approved_amount_and_capture(tmp_path):
                         "merchant": {"name": "United", "category": "airlines_air_carriers"}}, decision)
     assert res.status == "captured" and res.amount == 41000 and res.rail_ref.startswith("iauth_")
     assert fs.limits[ad.card_for("travel-bot")] == 41000
+    assert fs.cards[ad.card_for("travel-bot")]["metadata"]["intentguard_decision"] == "dec_1"   # v2.1: the webhook attaches to it
     kinds = [c[0] for c in fs.calls]
     assert kinds == ["cardholder.create", "card.create", "card.modify", "auth.create", "auth.capture"]
     # second decision for the same agent reuses the card and resets the limit
