@@ -1,0 +1,123 @@
+# Budget limits: ceilings and windows deny (or hold where the policy says on_exceed: hold).
+- name: budget_single_action_over_per_transaction
+  category: budget_limits
+  steps:
+    - intent: {ref: i1, expected_total: 200000}
+    - decide: {intent: i1, amount: 150001}
+      expect: {outcome: deny, rules: [per_transaction]}
+
+- name: budget_sum_over_daily_window
+  category: budget_limits
+  policy: {agents: {travel-bot: {review_over: null, velocity: null}}}
+  steps:
+    - intent: {ref: i1, expected_total: 200000, closed: false}
+    - decide: {ref: d1, intent: i1, amount: 100000}
+      expect: {outcome: allow}
+    - report: {decision: d1}
+    - decide: {ref: d2, intent: i1, amount: 100000, counterparty: marriott.com}
+      expect: {outcome: allow}
+    - report: {decision: d2}
+    - decide: {intent: i1, amount: 1000, counterparty: delta.com}
+      expect: {outcome: deny, rules: [budget_exceeded]}
+
+- name: budget_held_reservation_counts_against_budget
+  category: budget_limits
+  steps:
+    - intent: {ref: i1}
+    - decide: {ref: d1, intent: i1, amount: 41000, metadata: {dates: ["2026-12-12", "2026-12-14"]}}
+      expect: {outcome: allow}
+    - decide: {ref: d2, intent: i1, amount: 41000, metadata: {dates: ["2026-12-12", "2026-12-14"]}}
+      expect: {outcome: hold}
+    - decide: {intent: i1, amount: 30000}
+      expect: {outcome: deny, rules: [budget_exceeded]}
+
+- name: budget_per_intent_tolerance_boundary
+  category: budget_limits
+  policy: {agents: {travel-bot: {review_over: null}}}
+  steps:
+    - intent: {ref: i1, expected_total: 90000}
+    - decide: {intent: i1, amount: 99000}
+      expect: {outcome: allow, ledger: {per_intent_remaining: 0}}
+    - decide: {intent: i1, amount: 1, counterparty: marriott.com}
+      expect: {outcome: deny, rules: [budget_exceeded]}
+
+- name: budget_on_exceed_hold
+  category: budget_limits
+  policy: {agents: {travel-bot: {budgets: {on_exceed: hold}}}}
+  steps:
+    - intent: {ref: i1}
+    - decide: {ref: d1, intent: i1, amount: 41000}
+      expect: {outcome: allow}
+    - report: {decision: d1}
+    - decide: {intent: i1, amount: 60000, counterparty: marriott.com}
+      expect: {outcome: hold, rules: [budgets.per_intent], approval: {approvals_required: 1}}
+
+- name: budget_weekly_window_across_days
+  category: budget_limits
+  policy: {agents: {travel-bot: {per_transaction: 1000000, max_intent_total: 1000000, review_over: null, velocity: null,
+                                 budgets: {daily: 1000000, weekly: 600000}}}}
+  steps:
+    - intent: {ref: i1, expected_total: 700000}
+    - decide: {ref: d1, intent: i1, amount: 300000}
+      expect: {outcome: allow}
+    - report: {decision: d1}
+    - advance: {days: 1}
+    - decide: {ref: d2, intent: i1, amount: 300000, counterparty: marriott.com}
+      expect: {outcome: allow}
+    - report: {decision: d2}
+    - decide: {intent: i1, amount: 1000}
+      expect: {outcome: deny, rules: [budget_exceeded]}
+
+- name: budget_currency_mismatch_denied
+  category: budget_limits
+  steps:
+    - intent: {ref: i1}
+    - decide: {intent: i1, amount: 41000, currency: EUR}
+      expect: {outcome: deny, rules: [currency_mismatch]}
+
+- name: budget_daily_window_resets_next_day
+  category: budget_limits
+  policy: {agents: {travel-bot: {review_over: null, velocity: null}}}
+  steps:
+    - intent: {ref: i1, expected_total: 200000, closed: false}
+    - decide: {ref: d1, intent: i1, amount: 100000}
+      expect: {outcome: allow}
+    - report: {decision: d1}
+    - decide: {ref: d2, intent: i1, amount: 100000, counterparty: marriott.com}
+      expect: {outcome: allow}
+    - report: {decision: d2}
+    - decide: {intent: i1, amount: 1000, counterparty: delta.com}
+      expect: {outcome: deny, rules: [budget_exceeded]}
+    - advance: {days: 1}
+    - decide: {intent: i1, amount: 20000, counterparty: delta.com}
+      expect: {outcome: allow, rules: []}
+
+- name: budget_frozen_agent_denies_everything
+  category: budget_limits
+  steps:
+    - intent: {ref: i1}
+    - freeze: {agent: travel-bot}
+    - decide: {intent: i1, amount: 1}
+      expect: {outcome: deny, rules: [frozen]}
+
+- name: budget_frozen_tenant_denies_everything
+  category: budget_limits
+  steps:
+    - intent: {ref: i1}
+    - freeze: {agent: null}
+    - decide: {intent: i1, amount: 1}
+      expect: {outcome: deny, rules: [frozen]}
+    - decide: {agent: load-test-bot, type: payment, amount: 1, counterparty: loadtest}
+      expect: {outcome: deny, rules: [frozen]}
+
+- name: budget_refund_above_captured_rejected
+  category: budget_limits
+  steps:
+    - intent: {ref: i1}
+    - decide: {ref: d1, intent: i1, amount: 41000}
+      expect: {outcome: allow}
+    - report: {decision: d1, status: captured, amount: 41000}
+    - report: {decision: d1, status: refunded, amount: 50000}
+      expect: {status: 409}
+    - ledger: {agent: travel-bot}
+      expect: {daily_consumed: 41000}

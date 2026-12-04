@@ -1,0 +1,50 @@
+# IntentGuard example policy (PRD v2 appendix A). Amounts are integer minor units (cents).
+version: 1
+tenant: acme
+defaults:
+  currency: USD
+  timezone: America/Los_Angeles
+  intents: required                 # required | optional
+  hold_timeout_minutes: 15
+  pending_timeout_minutes: 60
+  expire_to: deny
+  risk_scorer: { enabled: false, hold_at: 70, timeout_ms: 800 }
+  fallback: { mode: unavailable }   # unavailable | local_ceiling
+
+approvers:
+  - id: amudhan@acme.com
+    channels: [slack:U0123]
+    max_amount: 500000              # may approve alone up to $5,000
+    owner_of: []                    # agents whose holds this approver may not resolve
+  - id: cfo@acme.com
+    channels: [slack:U0456]
+    max_amount: null                # unlimited
+
+rules:
+  two_approvers_over: 500000
+  out_of_hours: { start: "22:00", end: "07:00", action: hold }
+
+agents:
+  travel-bot:
+    action_types: [booking, refund]
+    per_transaction: 150000
+    max_intent_total: 200000
+    max_intent_days: 30
+    budgets:
+      daily: 200000
+      weekly: 600000
+      per_intent: { tolerance_pct: 10 }   # expected_total plus 10%
+    counterparties:
+      mode: known_only                    # allow | deny | known_only; listed = known
+      allow: [united.com, delta.com, marriott.com, hilton.com]
+      deny: ["*.ru"]
+    velocity: { per_minute: 3, per_hour: 20, per_day: 60, new_counterparties_per_day: 2 }
+    duplicates: { window_minutes: 120, match: [counterparty, amount], semantic: true, action_types: [booking] }
+    review_over: 80000
+
+  load-test-bot:                        # used by manual step 10 only
+    action_types: [payment]
+    intents: optional
+    per_transaction: 20000
+    budgets: { daily: 100000 }
+    counterparties: { mode: allow, allow: [loadtest] }

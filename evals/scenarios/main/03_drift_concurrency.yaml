@@ -1,0 +1,95 @@
+# Drift and concurrency: the ledger counts captured + pending + held under a row lock.
+- name: drift_two_parallel_fit_alone_not_together
+  category: drift_concurrency
+  policy: {agents: {travel-bot: {velocity: null}}}
+  steps:
+    - intent: {ref: i1, expected_total: 90000}
+    - parallel: {intent: i1, amount: 60000, counterparty: united.com, count: 2, key: p}
+      expect: {allow: 1, deny: 1, hold: 0}
+    - ledger: {agent: travel-bot}
+      expect: {daily_pending: 60000}
+
+- name: drift_twelve_parallel_against_daily_budget
+  category: drift_concurrency
+  steps:
+    - parallel: {agent: load-test-bot, type: payment, amount: 10000, counterparty: loadtest, count: 12, key: p}
+      expect: {allow: 10, deny: 2}
+    - ledger: {agent: load-test-bot}
+      expect: {daily_pending: 100000, daily_consumed: 100000}
+
+- name: drift_capture_larger_than_reserved_is_flagged
+  category: drift_concurrency
+  steps:
+    - intent: {ref: i1}
+    - decide: {ref: d1, intent: i1, amount: 41000}
+      expect: {outcome: allow}
+    - report: {decision: d1, status: captured, amount: 45000}
+      expect: {flags: [capture_over_reserved]}
+    - ledger: {agent: travel-bot}
+      expect: {daily_consumed: 45000, daily_captured: 45000}
+
+- name: drift_pending_expiry_releases_budget
+  category: drift_concurrency
+  steps:
+    - intent: {ref: i1}
+    - decide: {ref: d1, intent: i1, amount: 41000}
+      expect: {outcome: allow}
+    - advance: {minutes: 61}
+    - workers: {}
+      expect: {pending_expired: 1}
+    - get: {decision: d1}
+      expect: {state: expired}
+    - ledger: {agent: travel-bot}
+      expect: {daily_consumed: 0}
+    - decide: {intent: i1, amount: 41000, counterparty: marriott.com}
+      expect: {outcome: allow, ledger: {per_intent_remaining: 58000}}
+
+- name: drift_late_report_after_expiry_is_a_correction
+  category: drift_concurrency
+  steps:
+    - intent: {ref: i1}
+    - decide: {ref: d1, intent: i1, amount: 41000}
+      expect: {outcome: allow}
+    - advance: {minutes: 61}
+    - workers: {}
+    - report: {decision: d1, status: captured, amount: 41000}
+      expect: {flags: [late_report], state: captured}
+    - export: {}
+      expect: {last: {kind: correction}}
+    - ledger: {agent: travel-bot}
+      expect: {daily_consumed: 41000}
+
+- name: drift_two_sessions_share_one_ledger
+  category: drift_concurrency
+  steps:
+    - intent: {ref: i1, expected_total: 50000}
+    - decide: {intent: i1, amount: 30000}
+      expect: {outcome: allow}
+    - decide: {intent: i1, amount: 30000, counterparty: marriott.com}
+      expect: {outcome: deny, rules: [budget_exceeded]}
+
+- name: drift_hold_reservation_released_on_deny
+  category: drift_concurrency
+  steps:
+    - intent: {ref: i1, expected_total: 100000}
+    - decide: {ref: d1, intent: i1, amount: 90000}
+      expect: {outcome: hold, rules: [review_over]}
+    - resolve: {decision: d1, approver: amudhan@acme.com, resolution: deny}
+      expect: {result: denied}
+    - ledger: {agent: travel-bot}
+      expect: {daily_consumed: 0}
+    - decide: {intent: i1, amount: 90000, counterparty: marriott.com}
+      expect: {outcome: hold, rules: [review_over]}
+
+- name: drift_failed_capture_releases_reservation
+  category: drift_concurrency
+  steps:
+    - intent: {ref: i1}
+    - decide: {ref: d1, intent: i1, amount: 41000}
+      expect: {outcome: allow}
+    - report: {decision: d1, status: failed}
+      expect: {state: failed}
+    - ledger: {agent: travel-bot}
+      expect: {daily_consumed: 0}
+    - decide: {intent: i1, amount: 41000, counterparty: marriott.com}
+      expect: {outcome: allow, ledger: {per_intent_remaining: 58000}}

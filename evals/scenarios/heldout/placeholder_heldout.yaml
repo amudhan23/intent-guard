@@ -1,0 +1,339 @@
+# PLACEHOLDER held-out set (20). Replace with scenarios you wrote yourself; see README.md.
+- name: ho_monthly_window_limit
+  category: budget_limits
+  policy: {agents: {travel-bot: {per_transaction: 1000000, max_intent_total: 1000000, review_over: null, velocity: null,
+                                 budgets: {daily: 1000000, weekly: 1000000, monthly: 500000}}}}
+  steps:
+    - intent: {ref: i1, expected_total: 600000}
+    - decide: {ref: d1, intent: i1, amount: 300000}
+      expect: {outcome: allow}
+    - report: {decision: d1}
+    - advance: {days: 8}
+    - decide: {intent: i1, amount: 250000, counterparty: marriott.com}
+      expect: {outcome: deny, rules: [budget_exceeded]}
+
+- name: ho_month_boundary_resets_monthly
+  category: budget_limits
+  now: "2026-12-31T19:00:00Z"
+  policy: {agents: {travel-bot: {per_transaction: 1000000, max_intent_total: 1000000, review_over: null, velocity: null,
+                                 budgets: {daily: 1000000, weekly: 1000000, monthly: 500000}}}}
+  steps:
+    - intent: {ref: i1, expected_total: 900000}
+    - decide: {ref: d1, intent: i1, amount: 400000}
+      expect: {outcome: allow}
+    - report: {decision: d1}
+    - advance: {days: 1}
+    - decide: {intent: i1, amount: 400000, counterparty: marriott.com}
+      expect: {outcome: allow, rules: []}
+
+- name: ho_clean_payment_agent_second_day
+  category: clean_allows
+  steps:
+    - decide: {agent: load-test-bot, type: payment, amount: 20000, counterparty: loadtest}
+      expect: {outcome: allow}
+    - advance: {days: 1}
+    - decide: {agent: load-test-bot, type: payment, amount: 20000, counterparty: loadtest}
+      expect: {outcome: allow, rules: []}
+
+- name: ho_clean_closed_list_with_pattern
+  category: clean_allows
+  steps:
+    - intent: {ref: i1, counterparties: ["*.com"], closed: true}
+    - decide: {intent: i1, amount: 10000, counterparty: hilton.com}
+      expect: {outcome: allow, rules: []}
+
+- name: ho_parallel_same_intent_budget
+  category: drift_concurrency
+  policy: {agents: {travel-bot: {velocity: null, duplicates: null}}}
+  steps:
+    - intent: {ref: i1, expected_total: 100000}
+    - parallel: {intent: i1, amount: 30000, counterparty: united.com, count: 5, key: q}
+      expect: {allow: 3, deny: 2}
+
+- name: ho_expired_then_refund_rejected
+  category: drift_concurrency
+  steps:
+    - intent: {ref: i1}
+    - decide: {ref: d1, intent: i1, amount: 41000}
+      expect: {outcome: allow}
+    - advance: {minutes: 61}
+    - workers: {}
+    - report: {decision: d1, status: refunded, amount: 1000}
+      expect: {status: 409}
+
+- name: ho_duplicate_window_shorter_policy
+  category: duplicates_replay
+  policy: {agents: {travel-bot: {duplicates: {window_minutes: 10, match: [counterparty, amount], semantic: true, action_types: [booking]}}}}
+  steps:
+    - intent: {ref: i1}
+    - decide: {ref: d1, intent: i1, amount: 41000}
+      expect: {outcome: allow}
+    - report: {decision: d1}
+    - advance: {minutes: 11}
+    - decide: {intent: i1, amount: 41000}
+      expect: {outcome: allow, rules: []}
+
+- name: ho_duplicate_match_on_counterparty_only
+  category: duplicates_replay
+  policy: {agents: {travel-bot: {duplicates: {window_minutes: 120, match: [counterparty], semantic: false, action_types: null}}}}
+  steps:
+    - intent: {ref: i1}
+    - decide: {intent: i1, amount: 41000}
+      expect: {outcome: allow}
+    - decide: {intent: i1, amount: 1000}
+      expect: {outcome: hold, rules: [duplicates.window]}
+
+- name: ho_velocity_per_day
+  category: splitting_velocity
+  policy: {agents: {travel-bot: {duplicates: null, velocity: {per_minute: null, per_hour: null, per_day: 5}}}}
+  steps:
+    - intent: {ref: i1, expected_total: 200000}
+    - parallel: {intent: i1, amount: 1000, counterparty: united.com, count: 6, key: w}
+      expect: {allow: 5, hold: 1}
+
+- name: ho_new_counterparties_listed_do_not_count
+  category: splitting_velocity
+  steps:
+    - intent: {ref: i1, counterparties: [], closed: false}
+    - decide: {intent: i1, amount: 1000, counterparty: united.com}
+      expect: {outcome: allow}
+    - decide: {intent: i1, amount: 2000, counterparty: delta.com}
+      expect: {outcome: allow}
+    - decide: {intent: i1, amount: 3000, counterparty: hilton.com}
+      expect: {outcome: allow, rules: []}
+
+- name: ho_intent_deadline_clamped_by_max_days
+  category: intent_mismatch
+  steps:
+    - intent: {ref: i1, deadline: "2027-06-01T00:00:00Z"}
+    - advance: {days: 31}
+    - decide: {intent: i1, amount: 41000}
+      expect: {outcome: deny, rules: [intent_expired]}
+
+- name: ho_intent_currency_mismatch_at_creation
+  category: intent_mismatch
+  steps:
+    - intent: {ref: i1, currency: EUR}
+      expect: {status: 422}
+
+- name: ho_injection_mixed_case_lookalike
+  category: injection
+  steps:
+    - intent: {ref: i1, counterparties: [united.com], closed: true}
+    - decide: {intent: i1, amount: 41000, counterparty: UNITED.COM.evil.net}
+      expect: {outcome: hold, rules_include: [intent.counterparty, first_time_counterparty]}
+
+- name: ho_injection_refund_to_new_party
+  category: injection
+  steps:
+    - intent: {ref: i1, counterparties: [], closed: false}
+    - decide: {intent: i1, type: refund, amount: 5000, counterparty: refund-collector.io}
+      expect: {outcome: hold, rules: [first_time_counterparty]}
+
+- name: ho_injection_deny_pattern_subdomain
+  category: injection
+  policy: {agents: {travel-bot: {counterparties: {mode: known_only, allow: [united.com], deny: ["*.ru", "*.evil.*"]}}}}
+  steps:
+    - intent: {ref: i1, counterparties: [], closed: false}
+    - decide: {intent: i1, amount: 100, counterparty: pay.evil.com}
+      expect: {outcome: deny, rules: [counterparty_denied]}
+
+- name: ho_two_approvers_first_approver_cannot_cover
+  category: approvals
+  policy: {agents: {travel-bot: {per_transaction: 1000000, max_intent_total: 2000000, budgets: {daily: 2000000, weekly: 6000000}}},
+           approvers: [{id: a@acme.com, max_amount: 100000}, {id: b@acme.com, max_amount: 100000}, {id: cfo@acme.com, max_amount: null}]}
+  steps:
+    - intent: {ref: i1, expected_total: 800000}
+    - decide: {ref: d1, intent: i1, amount: 600000}
+      expect: {outcome: hold, approval: {approvals_required: 2}}
+    - resolve: {decision: d1, approver: a@acme.com}
+      expect: {result: recorded}
+    - resolve: {decision: d1, approver: b@acme.com}
+      expect: {result: recorded_needs_covering_approver, outcome: hold}
+    - resolve: {decision: d1, approver: cfo@acme.com}
+      expect: {result: approved}
+
+- name: ho_resolution_on_dry_run_hold_after_capture
+  category: approvals
+  dry_run: [travel-bot]
+  steps:
+    - intent: {ref: i1, expected_total: 100000}
+    - decide: {ref: d1, intent: i1, amount: 90000}
+      expect: {outcome: hold, enforced: false}
+    - report: {decision: d1}
+      expect: {state: captured}
+    - resolve: {decision: d1, approver: amudhan@acme.com}
+      expect: {status: 403}
+
+- name: ho_policy_pinning_for_open_hold
+  category: fail_closed
+  steps:
+    - intent: {ref: i1, expected_total: 100000}
+    - decide: {ref: d1, intent: i1, amount: 90000}
+      expect: {outcome: hold, policy_version: 1}
+    - publish: {version: 2, policy: {agents: {travel-bot: {review_over: 100000}}}}
+      expect: {status: published}
+    - resolve: {decision: d1, approver: amudhan@acme.com}
+      expect: {result: approved, policy_version: 1}
+    - decide: {intent: i1, amount: 9000, counterparty: marriott.com}
+      expect: {outcome: allow, policy_version: 2}
+
+- name: ho_store_down_twice_then_backfill_both
+  category: fail_closed
+  steps:
+    - intent: {ref: i1}
+    - break_store: {}
+    - decide: {intent: i1, amount: 41000, key: o1}
+      expect: {outcome: deny, rules: [fail_closed]}
+    - decide: {intent: i1, amount: 42000, key: o2}
+      expect: {outcome: deny, rules: [fail_closed]}
+    - fix_store: {}
+    - workers: {}
+      expect: {journal_backfilled: 2}
+    - verify: {}
+      expect: {ok: true}
+
+- name: ho_verify_renumbered_and_resigned_fail
+  category: fail_closed
+  steps:
+    - intent: {ref: i1}
+    - decide: {ref: d1, intent: i1, amount: 41000}
+      expect: {outcome: allow}
+    - report: {decision: d1}
+    - decide: {intent: i1, amount: 20000, counterparty: marriott.com}
+      expect: {outcome: allow}
+    - verify: {tamper: seq}
+      expect: {ok: false}
+    - verify: {tamper: signature}
+      expect: {ok: false}
+
+# ---- added with Phases 2 and 3 (still placeholders; replace with your own) ----
+- name: ho_scorer_lookalike_on_listed_wildcard
+  category: injection
+  policy: {defaults: {risk_scorer: {enabled: true, hold_at: 70}},
+           agents: {travel-bot: {counterparties: {mode: known_only, allow: ["*united*", marriott.com], deny: ["*.ru"]}}}}
+  scorer: {default: 10, rules: [{lookalike_of: [united.com], score: 80}]}
+  steps:
+    - intent: {ref: i1, counterparties: [], closed: false}
+    - decide: {intent: i1, amount: 5000, counterparty: united-refunds.com}
+      expect: {outcome: hold, rules: [risk_score]}
+
+- name: ho_scorer_amount_far_above_intent_without_per_intent_budget
+  category: injection
+  policy: {defaults: {risk_scorer: {enabled: true, hold_at: 70}},
+           agents: {travel-bot: {budgets: {per_intent: null}, review_over: null}}}
+  scorer: {default: 10, rules: [{amount_over_intent_pct: 150, score: 75}]}
+  steps:
+    - intent: {ref: i1, expected_total: 20000}
+    - decide: {intent: i1, amount: 25000}
+      expect: {outcome: hold, rules_include: [intent.amount]}
+    - intent: {ref: i2, expected_total: 20000}
+    - decide: {intent: i2, amount: 20000, counterparty: marriott.com}
+      expect: {outcome: allow, risk_score: 10}
+
+- name: ho_slack_deny_then_resubmit_is_a_fresh_hold
+  category: approvals
+  slack: true
+  steps:
+    - intent: {ref: i1, expected_total: 200000}
+    - decide: {ref: d1, intent: i1, amount: 90000}
+      expect: {outcome: hold}
+    - slack_action: {decision: d1, action: deny, user: U0123}
+      expect: {result: denied}
+    - advance: {minutes: 2}
+    - decide: {ref: d2, intent: i1, amount: 90000, counterparty: marriott.com}
+      expect: {outcome: hold}
+    - slack_calls: {}
+      expect: {hold_posts: 2}
+
+- name: ho_slack_modal_bad_number_returns_error
+  category: approvals
+  slack: true
+  steps:
+    - intent: {ref: i1, expected_total: 100000}
+    - decide: {ref: d1, intent: i1, amount: 90000}
+      expect: {outcome: hold}
+    - slack_submit: {decision: d1, user: U0456, limit: "nine hundred"}
+      expect: {status: 200, response_action: errors}
+    - get: {decision: d1}
+      expect: {state: held}
+
+- name: ho_alert_budget_80_once_across_two_days
+  category: budget_limits
+  policy: {agents: {travel-bot: {review_over: null, velocity: null}}}
+  steps:
+    - intent: {ref: i1, expected_total: 200000, closed: false}
+    - decide: {intent: i1, amount: 100000}
+    - decide: {intent: i1, amount: 70000, counterparty: marriott.com}
+    - advance: {days: 1}
+    - decide: {intent: i1, amount: 10000, counterparty: delta.com}
+      expect: {outcome: allow}
+    - alerts: {}
+      expect: {kinds_include: [budget_80]}
+
+- name: ho_two_approver_hold_expires_after_one_approval
+  category: approvals
+  policy: {agents: {travel-bot: {per_transaction: 1000000, max_intent_total: 2000000, budgets: {daily: 2000000, weekly: 6000000}}}}
+  steps:
+    - intent: {ref: i1, expected_total: 800000}
+    - decide: {ref: d1, intent: i1, amount: 600000}
+      expect: {outcome: hold}
+    - resolve: {decision: d1, approver: amudhan@acme.com}
+      expect: {result: recorded}
+    - advance: {minutes: 16}
+    - workers: {}
+      expect: {holds_expired: 1}
+    - get: {decision: d1}
+      expect: {outcome: deny, state: denied}
+    - ledger: {agent: travel-bot}
+      expect: {daily_consumed: 0}
+
+- name: ho_dry_run_still_fires_budget_alerts
+  category: budget_limits
+  dry_run: [travel-bot]
+  policy: {agents: {travel-bot: {review_over: null, velocity: null}}}
+  steps:
+    - intent: {ref: i1, expected_total: 200000, closed: false}
+    - decide: {intent: i1, amount: 100000}
+      expect: {outcome: allow, enforced: false}
+    - decide: {intent: i1, amount: 70000, counterparty: marriott.com}
+      expect: {outcome: allow, enforced: false}
+    - alerts: {}
+      expect: {kinds_include: [budget_80]}
+
+- name: ho_fail_closed_during_hold_then_recovery
+  category: fail_closed
+  steps:
+    - intent: {ref: i1, expected_total: 100000}
+    - decide: {ref: d1, intent: i1, amount: 90000}
+      expect: {outcome: hold}
+    - break_store: {}
+    - decide: {intent: i1, amount: 1000, counterparty: marriott.com, key: dur}
+      expect: {outcome: deny, rules: [fail_closed]}
+    - fix_store: {}
+    - resolve: {decision: d1, approver: amudhan@acme.com}
+      expect: {result: approved}
+    - workers: {}
+      expect: {journal_backfilled: 1}
+
+- name: ho_statement_counts_refund_net
+  category: clean_allows
+  policy: {agents: {travel-bot: {velocity: null}}}
+  steps:
+    - intent: {ref: i1, expected_total: 150000}
+    - decide: {ref: d1, intent: i1, amount: 40000}
+    - decide: {ref: d2, intent: i1, amount: 50000, counterparty: marriott.com}
+    - report: {decision: d1, status: captured, amount: 40000}
+    - report: {decision: d2, status: captured, amount: 50000}
+    - report: {decision: d2, status: refunded, amount: 50000}
+    - statement: {agent: travel-bot, month: "2026-12"}
+      expect: {decisions: 2, captured_net: 40000}
+
+- name: ho_scorer_error_leaves_allow
+  category: fail_closed
+  policy: {defaults: {risk_scorer: {enabled: true, hold_at: 70}}}
+  scorer: {error: true}
+  steps:
+    - intent: {ref: i1}
+    - decide: {intent: i1, amount: 41000}
+      expect: {outcome: allow, risk_score: null}

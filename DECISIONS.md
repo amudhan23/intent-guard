@@ -1,0 +1,117 @@
+# DECISIONS.md — assumptions made while building
+
+Where the PRD (v2) left something open, this is the call that was made and why. Each one
+is cheap to reverse; none changes the API shape.
+
+## Scope
+
+1. **Approvals resolve through the API in Phase 1.** The PRD puts the Slack inbox in Phase 2,
+   but the approvals eval category and the self-approval, tier and expiry rules need a
+   resolution path now. `POST /v1/approvals/{id}/resolve` with an `approve`-scoped key
+   (which carries the approver's identity) is that path; the Slack Bolt app in Phase 2 will
+   call the same service function after verifying the Slack signing secret.
+2. **Freeze is in Phase 1.** It is one flag and one receipt kind, and the rule chain's step 1
+   reads it; building it later would have meant touching the engine twice.
+3. **Webhooks ship now** (registration, HMAC-signed delivery, backoff) because chain-head
+   delivery (FR-31, a Phase 1 Must) is a webhook.
+4. Phases 2 and 3 were built on top of the Phase 1 tree in the same session (see the
+   "Phases 2 and 3" section at the end); the Phase 1 decisions above still hold.
+
+## Engine and ledger
+
+5. **Where the PRD's step 4 and step 5 overlap, step 5 wins by construction.** A single action
+   above `expected_total` + tolerance is caught by the `per_intent` budget window (step 5,
+   deny) before intent consistency (step 8, hold) ever runs. Step 8's `intent.amount` hold
+   therefore only fires for agents with no `per_intent` budget. This matches the PRD's
+   ordering; it just means the appendix policy never produces `intent.amount`.
+6. **Budget windows sum ledger entries by the decision's window keys**, fixed at decision time
+   in the agent's time zone. A refund or late report moves money in the window of the
+   original decision, which is what FR-19/FR-20 ask for.
+7. **Known counterparties are per agent** (open question in section 9). `known_counterparties`
+   is keyed by (tenant, agent, counterparty); switching to per tenant is one column.
+8. **Listed counterparties count as known from the start and never as "new"** for the
+   `new_counterparties_per_day` velocity rule. A counterparty becomes known when a human
+   approves an action to it, whatever the hold reason was.
+9. **Velocity counts submitted actions, not allowed ones.** A looping agent that is being
+   denied still trips the rate rules, which is the point of them.
+10. **`expire_to: allow` uses `expire_to_allow_under` as a strict upper bound** and the
+    resulting allow gets a fresh pending timeout; an unclaimed one expires like any other.
+11. **Dry-run holds stay open until they expire** and a capture reported on one is accepted
+    and flagged `captured_while_held_dry_run`; the approval row is closed with that status
+    so the inbox does not keep showing it.
+12. **Over-capture is accepted and counted in full** (flag `capture_over_reserved`); the
+    policy option to deny over-captures beyond a tolerance is left for Phase 2.
+13. **Degraded-mode decisions synced later carry no intent and no policy hash** and are
+    recorded under the window of their real `decided_at`.
+
+## Receipts and verification
+
+14. **`signing_key_id` is inside the hashed body** (every field but `hash` and `signature`).
+    Appendix C says the same; the first draft of the code appended it after hashing, which
+    the verifier caught.
+15. **Chain heads sign `{tenant, seq, hash, published_at}`** and are delivered through the
+    `chain_head.published` webhook. `POST /v1/receipts/heads/publish` exists so a customer
+    (or the manual script) can force one without waiting an hour.
+16. **A filtered export verifies what it holds** and warns that links were only checked
+    between consecutive sequence numbers; only an unfiltered export can be `complete`.
+17. **Fail-closed receipts are backfilled from a per-instance append-only file** by the worker
+    loop (and by `POST /v1/workers/run`). They have no `decision_id`; the action and the
+    error are in the body. The idempotency key of a fail-closed decision is not stored, so
+    a retry re-evaluates (FR-17).
+18. **API keys are cached in memory for five minutes** so a known key still authenticates
+    while the store is down and the deny can be journaled under the right tenant. A key
+    never seen by this instance gets 503 `unavailable` instead; the SDK treats both as
+    outage.
+
+## Operational
+
+19. **`IG_FAKE_NOW` pins the service clock** (development only) so the manual script can run
+    outside working hours and expiry can be walked through. With a pinned clock every
+    action is "in the same minute", so velocity rules will fire after three actions.
+20. **`docker compose up` is a development setup**, as the PRD says; it runs one API process
+    with the worker loop in-process and a single Postgres.
+21. **The held-out scenarios in `evals/scenarios/heldout/` are placeholders written by the same
+    assistant that wrote the engine.** They make the harness runnable; they are not the
+    founder-written held-out set the PRD asks for. See the README there.
+
+## Phases 2 and 3
+
+22. **Slack posts happen after the decision transaction commits**, from the API layer, not
+    inside `service.decide()`. A Slack outage therefore never fails a decision closed; the
+    hold stays resolvable through the API and the Slack error is kept on the approval row.
+23. **Rejected resolutions are recorded before the 403 is returned.** The first version wrote
+    the `rejected_resolution` receipt and then raised inside the transaction, which rolled the
+    receipt back; `resolve()` now returns the rejection and the API layer answers 403 after
+    committing (FR-26).
+24. **Slack identity comes from the policy.** A Slack user is an approver only if some
+    approver's `channels` lists `slack:<user id>` in the decision's own policy version. An
+    unknown user is recorded as `slack:<id>` with a rejected resolution and gets an ephemeral
+    message; nothing is looked up in Slack's directory.
+25. **One Slack app per IntentGuard deployment**, with one signing secret
+    (`IG_SLACK_SIGNING_SECRET`); each tenant stores its own bot token and channel. Approver
+    DMs are not used in v1; the hold goes to the tenant's channel and mentions the eligible
+    approvers.
+26. **Alerts are deduplicated on (tenant, kind, key)** where the key includes the window
+    (budget), the 5-minute bucket (deny spike), the approval id (hold age) or the decision id
+    (pending expiry), so each fires once. Budget alerts are evaluated synchronously after each
+    decision (about 15 ms on the measured path); moving them to the worker loop is a one-line
+    change if that cost matters.
+27. **The scorer runs inside the decision transaction**, after the deterministic chain and
+    before the reservation is written, so the agent row lock is held for up to `timeout_ms`.
+    The PRD accepts this (the scorer is the only external call on the path); a two-phase
+    design would let the scorer run without the lock at the cost of a second ledger check.
+28. **Scorer input is the redacted agent message, the intent's purpose (also redacted), the
+    action, the last ten decisions for the agent and a short policy summary.** No metadata
+    other than `agent_message` leaves the service.
+29. **The eval scorer is a stub driven by the scenario file** (`evals/stub_model.py`), so the
+    injection scenarios test the engine's handling of a score, not any model. Measuring a real
+    model's catch rate on the injection category is the Phase 3 gate the PRD leaves to the
+    founder.
+30. **Stripe Issuing refuses live keys in this phase** and sets a `per_authorization` spending
+    limit equal to the approved amount immediately before authorizing; the card map (agent to
+    card id) is a JSON file the customer keeps.
+31. **The dashboard holds the API key in localStorage** and is served without authentication
+    (it is a static page); every data call carries the key. It is a v0: no auth of its own,
+    no multi-tenant switcher.
+32. **The TypeScript SDK has no runtime dependencies** (global `fetch`, `node:fs` for the
+    journal) and targets Node 18+; the browser build is left for a partner that needs it.
