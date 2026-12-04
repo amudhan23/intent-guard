@@ -90,6 +90,11 @@ class SlackConfig(Strict):
     channel: Optional[str] = None
 
 
+class StripeConfig(Strict):
+    webhook_secrets: Optional[list[str]] = None   # the signing secrets of your Stripe endpoints (sync + events)
+    default_agent: Optional[str] = None
+
+
 class WebhookCreate(Strict):
     url: str
     events: list[str] = ["decision.created", "approval.resolved", "budget.threshold", "policy.published", "chain_head.published"]

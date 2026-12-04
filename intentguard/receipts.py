@@ -101,6 +101,7 @@ class VerifyResult:
     head_checked: bool = False
     approver_signatures_checked: int = 0
     unsigned_resolutions: int = 0
+    safr_entries_checked: int = 0
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
@@ -109,6 +110,8 @@ class VerifyResult:
                  f"head checked: {'yes' if self.head_checked else 'no'}",
                  f"approver passkey signatures checked: {self.approver_signatures_checked}"
                  + (f" (plus {self.unsigned_resolutions} resolution(s) signed only by the server)" if self.unsigned_resolutions else "")]
+        if self.safr_entries_checked:
+            lines.append(f"SAFR audit entries matched to receipts: {self.safr_entries_checked}")
         lines += [f"WARNING: {w}" for w in self.warnings]
         lines += [f"ERROR: {e}" for e in self.errors]
         lines.append("VERIFY PASS" if self.ok else "VERIFY FAIL")
@@ -187,5 +190,17 @@ def verify_export(export: dict) -> VerifyResult:
             res.errors.append(f"last receipt seq {receipts[-1].get('seq')} differs from head seq {hs}")
     elif export.get("complete"):
         res.warnings.append("no chain head in the export; the chain tail could not be anchored")
+    # v2.1: a SAFR-shaped export is a view over the same receipts; every entry must point at a receipt it matches
+    if export.get("format") == "intentguard-safr-export/1":
+        by_id = {r.get("receipt_id"): r for r in receipts}
+        for e in export.get("entries") or []:
+            integ = e.get("integrity") or {}
+            r = by_id.get(integ.get("receipt_id"))
+            if r is None:
+                res.errors.append(f"safr entry {e.get('entry_id')}: no receipt {integ.get('receipt_id')} in the export")
+            elif r.get("hash") != integ.get("hash") or r.get("signature") != integ.get("signature"):
+                res.errors.append(f"safr entry {e.get('entry_id')}: integrity fields differ from receipt {r.get('receipt_id')}")
+            else:
+                res.safr_entries_checked += 1
     res.ok = not res.errors
     return res

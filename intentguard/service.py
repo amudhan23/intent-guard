@@ -253,6 +253,9 @@ def decision_response(s: Session, d: Decision, replay: bool = False) -> dict:
 
 
 def decide(s: Session, tenant_id: str, a: ActionIn, now: datetime, scorer: Optional[CachedScorer] = None) -> dict:
+    import time as _time
+    t_start = _time.perf_counter()
+    timing: dict[str, int] = {}
     tenant = s.get(Tenant, tenant_id)
     pol, prow = active_policy(s, tenant_id)
     eff = pol.agent(a.agent_id)
@@ -295,7 +298,10 @@ def decide(s: Session, tenant_id: str, a: ActionIn, now: datetime, scorer: Optio
         ctx = EvalContext(action=a, agent=eff, policy=pol, now=now, intent=intent_snap,
                           tenant_frozen=bool(tenant.frozen), agent_frozen=bool(agent_row.frozen),
                           ledger=ledger_snap, history=hist)
+        t_eval = _time.perf_counter()
         ev = evaluate(ctx)
+        timing["snapshot_ms"] = int((t_eval - t_start) * 1000)
+        timing["evaluate_ms"] = int((_time.perf_counter() - t_eval) * 1000)
         ev_outcome, reasons = ev.outcome, ev.as_reasons()
         tier, required, eligible, remaining = ev.tier, ev.approvals_required, ev.eligible_approvers, ev.remaining
         pending_timeout, hold_timeout = eff.pending_timeout_minutes, eff.hold_timeout_minutes
@@ -316,7 +322,9 @@ def decide(s: Session, tenant_id: str, a: ActionIn, now: datetime, scorer: Optio
                 (a.metadata or {}).get("agent_message") if isinstance(a.metadata, dict) else None,
                 eff.risk_scorer.redact_names,
             )
+            t_sc = _time.perf_counter()
             risk = scorer.score_action((tenant_id, a.agent_id, a.idempotency_key), payload, eff.risk_scorer.timeout_ms)
+            timing["scorer_ms"] = int((_time.perf_counter() - t_sc) * 1000)
             if risk.score is not None and risk.score >= eff.risk_scorer.hold_at:
                 ev_outcome = "hold"
                 reasons = reasons + [{"rule": "risk_score", "message": risk.rationale or "risk score above hold_at", "matched": risk.score}]
@@ -353,8 +361,11 @@ def decide(s: Session, tenant_id: str, a: ActionIn, now: datetime, scorer: Optio
         d.approval_id = approval.id
 
     tenant = lock_tenant(s, tenant_id)
+    timing["total_ms"] = int((_time.perf_counter() - t_start) * 1000)
+    d.timing = timing
     r = append_receipt(s, tenant, "decision", now, d.id, {
-        "policy_version": prow.version, "policy_hash": prow.hash,
+        "policy_version": prow.version, "policy_hash": prow.hash, "timing_ms": timing,
+        "ledger_remaining": remaining,  # v2.1: the system state the decision was made against (SAFR context metadata)
         "action": {"agent_id": a.agent_id, "intent_id": action.intent_id, "type": a.action_type, "amount": a.amount,
                    "currency": a.currency, "counterparty": a.counterparty, "rail": a.rail,
                    "idempotency_key": a.idempotency_key},

@@ -70,9 +70,18 @@ class StripeIssuingAdapter:
         self._save_map()
         return card["id"]
 
-    def set_limit(self, card_id: str, amount: int) -> None:
-        """The card may authorize at most the approved amount, once (per_authorization), until the next decision."""
-        self.stripe.issuing.Card.modify(card_id, spending_controls={"spending_limits": [{"amount": max(amount, 1), "interval": "per_authorization"}]})
+    def set_limit(self, card_id: str, amount: int, decision_id: Optional[str] = None, intent_id: Optional[str] = None,
+                  agent_id: Optional[str] = None) -> None:
+        """The card may authorize at most the approved amount, once (per_authorization), until the next decision.
+
+        The card's metadata names the decision the next authorization belongs to, so a tenant that also
+        points Stripe's real-time authorization webhook at IntentGuard (v2.1) gets that authorization
+        attached to this decision instead of evaluated a second time."""
+        params: dict[str, Any] = {"spending_controls": {"spending_limits": [{"amount": max(amount, 1), "interval": "per_authorization"}]}}
+        if decision_id is not None or intent_id is not None or agent_id is not None:
+            params["metadata"] = {k: v for k, v in (("intentguard_agent", agent_id), ("intentguard_decision", decision_id or ""),
+                                                   ("intentguard_intent", intent_id or "")) if v is not None}
+        self.stripe.issuing.Card.modify(card_id, **params)
 
     # ------------------------------------------------------------------ RailAdapter
 
@@ -83,7 +92,8 @@ class StripeIssuingAdapter:
         if amount > approved:
             raise ValueError(f"action amount {amount} exceeds the approved amount {approved}")
         card_id = self.card_for(agent_id)
-        self.set_limit(card_id, approved)
+        self.set_limit(card_id, approved, decision_id=decision.get("decision_id"),
+                       intent_id=action.get("intent_id") or (decision.get("action") or {}).get("intent_id"), agent_id=agent_id)
         merchant = action.get("merchant") or {}
         auth = self.stripe.issuing.Authorization.TestHelpers.create(
             amount=amount, currency=action.get("currency", self.currency).lower(), card=card_id,

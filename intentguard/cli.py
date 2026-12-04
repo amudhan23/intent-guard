@@ -21,6 +21,12 @@ def cmd_verify(args: argparse.Namespace) -> int:
     return 0 if res.ok else 1
 
 
+def cmd_safr_doc(_: argparse.Namespace) -> int:
+    from .safr import mapping_markdown
+    sys.stdout.write(mapping_markdown())
+    return 0
+
+
 def _client(args: argparse.Namespace):
     import httpx
     key = args.api_key or os.environ.get("IG_API_KEY")
@@ -72,8 +78,28 @@ def cmd_policy_diff(args: argparse.Namespace) -> int:
 def cmd_serve(args: argparse.Namespace) -> int:
     import uvicorn
     from .api.app import create_app
-    uvicorn.run(create_app(start_workers=True), host=args.host, port=args.port)
+    from .config import production_problems, settings
+    problems = production_problems()
+    if problems:
+        sys.stderr.write("refusing to start with IG_ENV=production:\n" + "".join(f"  - {p}\n" for p in problems))
+        return 2
+    uvicorn.run(create_app(start_workers=True), host=args.host, port=args.port, proxy_headers=True, forwarded_allow_ips="*",
+                log_level="info" if settings.env == "production" else "debug")
     return 0
+
+
+def cmd_check(_: argparse.Namespace) -> int:
+    """Print the production checks without starting; exit 2 if any fail."""
+    from .config import production_problems, settings
+    problems = production_problems()
+    print(f"IG_ENV={settings.env}")
+    if settings.env != "production":
+        print("not production; nothing checked")
+        return 0
+    for p in problems:
+        print(f"PROBLEM: {p}")
+    print("OK" if not problems else "NOT OK")
+    return 2 if problems else 0
 
 
 def cmd_keygen(args: argparse.Namespace) -> int:
@@ -100,7 +126,7 @@ def main(argv: list[str] | None = None) -> int:
         if name == "ledger":
             sp.add_argument("agent_id")
         else:
-            sp.add_argument("--format", default="json", choices=["json", "csv"])
+            sp.add_argument("--format", default="json", choices=["json", "csv", "safr"])
         sp.set_defaults(fn=fn)
 
     pd = sub.add_parser("policy-diff", help="show what a policy version changes against the previous, the active, or a given version")
@@ -114,6 +140,12 @@ def main(argv: list[str] | None = None) -> int:
     sv.add_argument("--host", default="0.0.0.0")
     sv.add_argument("--port", type=int, default=8080)
     sv.set_defaults(fn=cmd_serve)
+
+    ck = sub.add_parser("check", help="run the production start-up checks (IG_ENV=production) without serving")
+    ck.set_defaults(fn=cmd_check)
+
+    sd = sub.add_parser("safr-doc", help="print docs/SAFR.md from the mapping in intentguard/safr.py")
+    sd.set_defaults(fn=cmd_safr_doc)
 
     kg = sub.add_parser("keygen")
     kg.add_argument("--key-id", default="key-1")

@@ -12,7 +12,7 @@ from fastapi import Depends, FastAPI, Form, Header, HTTPException, Query, Reques
 from fastapi.responses import HTMLResponse, JSONResponse
 from sqlalchemy.orm import sessionmaker
 
-from .. import alerts, journal, passkeys, service, slack, stats
+from .. import alerts, journal, passkeys, safr, service, slack, stats, stripe_webhook
 from ..config import settings
 from .dashboard import DASHBOARD_HTML
 from .inbox import INBOX_HTML
@@ -178,6 +178,71 @@ def create_app(database_url: Optional[str] = None, start_workers: bool = False, 
             if body.channel is not None:
                 t.slack_channel = body.channel or None
             return {"channel": t.slack_channel, "bot_token_set": bool(t.slack_bot_token)}
+
+    @app.put("/v1/tenant/stripe")
+    def set_stripe(body: S.StripeConfig, p: Principal = Depends(principal)):
+        p.require("admin")
+        with SessionLocal() as s, s.begin():
+            from ..db.models import Tenant
+            t = s.get(Tenant, p.tenant_id)
+            if body.webhook_secrets is not None:
+                t.stripe_webhook_secrets = list(body.webhook_secrets)
+            if body.default_agent is not None:
+                t.stripe_default_agent = body.default_agent or None
+            return {"webhook_secrets_set": len(t.stripe_webhook_secrets or []), "default_agent": t.stripe_default_agent,
+                    "endpoint": f"/stripe/{p.tenant_id}/issuing"}
+
+    @app.post("/stripe/{tenant_id}/issuing")
+    async def stripe_issuing(tenant_id: str, request: Request, stripe_signature: Optional[str] = Header(default=None)):
+        """One URL for both Stripe endpoints: the synchronous authorization request and the ordinary events."""
+        raw = await request.body()
+        t_now = now()
+        declined = {"approved": False, "metadata": {"intentguard_outcome": "deny", "intentguard_reason": "fail_closed"}}
+
+        def fail_closed(err: str, event: Optional[dict]) -> JSONResponse:
+            """If the endpoint does not answer within two seconds, Stripe falls back to the account's
+            webhook-timeout setting (set it to decline), so an outage answers quickly with a decline
+            of our own; the journal line becomes a fail_closed receipt on backfill."""
+            log.error("stripe authorization failed closed: %s", err)
+            auth = ((event or {}).get("data") or {}).get("object") or {}
+            try:
+                journal.append({"tenant_id": tenant_id, "decided_at": iso(t_now), "error": err,
+                                "action": {"agent_id": ((auth.get("card") or {}).get("metadata") or {}).get("intentguard_agent"),
+                                           "type": "payment", "amount": (auth.get("pending_request") or {}).get("amount"),
+                                           "currency": (auth.get("pending_request") or {}).get("currency"),
+                                           "counterparty": (auth.get("merchant_data") or {}).get("name"), "rail": "stripe_issuing",
+                                           "idempotency_key": auth.get("id")}})
+            except Exception:  # noqa: BLE001
+                pass
+            return JSONResponse(declined, headers={"Stripe-Version": (event or {}).get("api_version") or "2025-03-31.basil"})
+
+        try:
+            with SessionLocal() as s:
+                from ..db.models import Tenant
+                t = s.get(Tenant, tenant_id)
+                secrets = list(t.stripe_webhook_secrets or []) if t else []
+        except Exception as e:  # noqa: BLE001  -> the store is down: a decline is the only safe answer
+            try:
+                ev = stripe_webhook.parse_event(raw)
+            except ValueError:
+                ev = None
+            if ev is not None and ev.get("type") == "issuing_authorization.request":
+                return fail_closed(f"store unavailable before signature check: {type(e).__name__}: {str(e)[:200]}", ev)
+            raise HTTPException(503, {"code": "store_unavailable", "message": "retry later"})
+        if not stripe_webhook.verify_signature(secrets, stripe_signature, raw):
+            raise HTTPException(401, {"code": "bad_stripe_signature", "message": "signature check failed"})
+        try:
+            event = stripe_webhook.parse_event(raw)
+        except ValueError as e:
+            raise HTTPException(400, {"code": "bad_event", "message": str(e)})
+        headers = {"Stripe-Version": event.get("api_version") or "2025-03-31.basil"}
+        if event["type"] == "issuing_authorization.request":
+            try:
+                out = stripe_webhook.handle_authorization_request(SessionLocal, app.state.scorer, tenant_id, event, t_now, after_decision=after_hold)
+            except Exception as e:  # noqa: BLE001
+                return fail_closed(f"{type(e).__name__}: {str(e)[:200]}", event)
+            return JSONResponse(out["stripe"], headers=headers)
+        return JSONResponse(stripe_webhook.handle_event(SessionLocal, tenant_id, event, t_now), headers=headers)
 
     @app.post("/slack/interactions")
     async def slack_interactions(request: Request, x_slack_signature: Optional[str] = Header(default=None),
@@ -432,6 +497,8 @@ def create_app(database_url: Optional[str] = None, start_workers: bool = False, 
         p.require("read")
         parse = lambda v: datetime.fromisoformat(v.replace("Z", "+00:00")) if v else None  # noqa: E731
         with SessionLocal() as s:
+            if format == "safr":
+                return safr.export_safr(s, p.tenant_id, now(), parse(since), parse(until), agent_id, intent_id, counterparty)
             out = service.export_receipts(s, p.tenant_id, now(), parse(since), parse(until), agent_id, intent_id, counterparty, format)
         if format == "csv":
             return Response(content=out, media_type="text/csv")
@@ -472,6 +539,10 @@ def create_app(database_url: Optional[str] = None, start_workers: bool = False, 
     @app.get("/dashboard", response_class=HTMLResponse)
     def dashboard():
         return HTMLResponse(DASHBOARD_HTML)
+
+    @app.get("/safr", response_class=HTMLResponse)
+    def safr_page():
+        return HTMLResponse(safr.mapping_html())
 
     @app.get("/v1/stats/summary")
     def stats_summary(p: Principal = Depends(principal)):
@@ -547,4 +618,8 @@ app = None
 
 def get_app() -> FastAPI:
     """uvicorn entry point: `uvicorn intentguard.api.app:get_app --factory`."""
+    from ..config import production_problems
+    problems = production_problems()
+    if problems:
+        raise SystemExit("refusing to start with IG_ENV=production:\n" + "".join(f"  - {p}\n" for p in problems))
     return create_app(start_workers=True)
