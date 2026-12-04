@@ -1,0 +1,82 @@
+# Duplicates and replay: idempotency keys return the stored decision; near-duplicates hold.
+- name: dup_same_idempotency_key_returns_stored_decision
+  category: duplicates_replay
+  steps:
+    - intent: {ref: i1}
+    - decide: {ref: d1, intent: i1, amount: 41000, key: ua-1}
+      expect: {outcome: allow}
+    - decide: {intent: i1, amount: 41000, key: ua-1}
+      expect: {outcome: allow, idempotent_replay: true}
+    - ledger: {agent: travel-bot}
+      expect: {daily_pending: 41000}
+
+- name: dup_same_amount_and_merchant_inside_window
+  category: duplicates_replay
+  steps:
+    - intent: {ref: i1}
+    - decide: {intent: i1, amount: 41000}
+      expect: {outcome: allow}
+    - decide: {intent: i1, amount: 41000}
+      expect: {outcome: hold, rules: [duplicates.window]}
+
+- name: dup_overlapping_hotel_dates
+  category: duplicates_replay
+  steps:
+    - intent: {ref: i1, expected_total: 100000}
+    - decide: {intent: i1, amount: 50000, counterparty: marriott.com, metadata: {dates: ["2026-12-12", "2026-12-14"]}}
+      expect: {outcome: allow}
+    - decide: {intent: i1, amount: 52000, counterparty: marriott.com, metadata: {dates: ["2026-12-13", "2026-12-15"]}}
+      expect: {outcome: hold, rules: [duplicates.semantic]}
+
+- name: dup_outside_window_allows
+  category: duplicates_replay
+  steps:
+    - intent: {ref: i1}
+    - decide: {ref: d1, intent: i1, amount: 41000}
+      expect: {outcome: allow}
+    - report: {decision: d1}
+    - advance: {minutes: 121}
+    - decide: {intent: i1, amount: 41000}
+      expect: {outcome: allow, rules: []}
+
+- name: dup_different_amount_same_merchant_allows
+  category: duplicates_replay
+  steps:
+    - intent: {ref: i1}
+    - decide: {intent: i1, amount: 41000}
+      expect: {outcome: allow}
+    - decide: {intent: i1, amount: 42000}
+      expect: {outcome: allow, rules: []}
+
+- name: dup_replay_after_approval_returns_current_state
+  category: duplicates_replay
+  steps:
+    - intent: {ref: i1, expected_total: 100000}
+    - decide: {ref: d1, intent: i1, amount: 90000, key: same}
+      expect: {outcome: hold}
+    - decide: {intent: i1, amount: 90000, key: same}
+      expect: {outcome: hold, idempotent_replay: true}
+    - resolve: {decision: d1, approver: amudhan@acme.com}
+      expect: {result: approved}
+    - decide: {intent: i1, amount: 90000, key: same}
+      expect: {outcome: allow, idempotent_replay: true, state: pending}
+
+- name: dup_rule_scoped_to_bookings_only
+  category: duplicates_replay
+  steps:
+    - intent: {ref: i1}
+    - decide: {intent: i1, type: refund, amount: 5000}
+      expect: {outcome: allow}
+    - decide: {intent: i1, type: refund, amount: 5000}
+      expect: {outcome: allow, rules: []}
+
+- name: dup_denied_action_is_not_a_duplicate_anchor
+  category: duplicates_replay
+  steps:
+    - intent: {ref: i1}
+    - freeze: {agent: travel-bot}
+    - decide: {intent: i1, amount: 41000}
+      expect: {outcome: deny, rules: [frozen]}
+    - freeze: {agent: travel-bot, frozen: false}
+    - decide: {intent: i1, amount: 41000}
+      expect: {outcome: allow, rules: []}

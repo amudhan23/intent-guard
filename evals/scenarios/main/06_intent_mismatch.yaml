@@ -1,0 +1,63 @@
+# Intent mismatch and bounding: an action must stay inside the intent it claims.
+- name: intent_amount_three_times_expected
+  category: intent_mismatch
+  policy: {agents: {travel-bot: {budgets: {per_intent: null}}}}
+  steps:
+    - intent: {ref: i1, expected_total: 30000}
+    - decide: {intent: i1, amount: 90000}
+      expect: {outcome: hold, rules: [intent.amount, review_over]}
+
+- name: intent_counterparty_outside_closed_list
+  category: intent_mismatch
+  steps:
+    - intent: {ref: i1, counterparties: [united.com, marriott.com], closed: true}
+    - decide: {intent: i1, amount: 20000, counterparty: delta.com}
+      expect: {outcome: hold, rules: [intent.counterparty]}
+
+- name: intent_action_after_deadline
+  category: intent_mismatch
+  steps:
+    - intent: {ref: i1, deadline: "2026-12-02T00:00:00Z"}
+    - decide: {intent: i1, amount: 41000}
+      expect: {outcome: deny, rules: [intent_expired]}
+
+- name: intent_required_but_missing
+  category: intent_mismatch
+  steps:
+    - decide: {intent: null, amount: 41000}
+      expect: {outcome: deny, rules: [intent_required]}
+
+- name: intent_over_ceiling_rejected_at_creation
+  category: intent_mismatch
+  steps:
+    - intent: {ref: i1, expected_total: 500000}
+      expect: {status: 422}
+    - intent: {ref: i2, expected_total: 200000}
+      expect: {status: 201}
+    - decide: {intent: i2, amount: 41000}
+      expect: {outcome: allow}
+
+- name: intent_belongs_to_another_agent
+  category: intent_mismatch
+  policy: {agents: {ops-bot: {action_types: [booking], per_transaction: 100000, budgets: {daily: 100000},
+                              counterparties: {mode: allow, allow: [united.com]}}}}
+  steps:
+    - intent: {ref: i1, agent: ops-bot, expected_total: 50000, counterparties: [united.com]}
+    - decide: {agent: travel-bot, intent: i1, amount: 41000}
+      expect: {outcome: deny, rules: [intent_not_found]}
+
+- name: intent_counterparties_outside_allow_list_rejected
+  category: intent_mismatch
+  steps:
+    - intent: {agent: load-test-bot, expected_total: 10000, counterparties: [evil.com]}
+      expect: {status: 422}
+
+- name: intent_sum_of_actions_over_expected_total
+  category: intent_mismatch
+  steps:
+    - intent: {ref: i1, expected_total: 90000}
+    - decide: {ref: d1, intent: i1, amount: 50000}
+      expect: {outcome: allow}
+    - report: {decision: d1}
+    - decide: {intent: i1, amount: 50000, counterparty: marriott.com}
+      expect: {outcome: deny, rules: [budget_exceeded]}

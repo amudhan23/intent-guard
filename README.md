@@ -1,189 +1,315 @@
 # IntentGuard
 
-**Rain controls whether an agent *can* spend. IntentGuard verifies whether the spend *matches what the user actually asked for*.**
+Policy, approval and audit layer for AI agents that move money. This tree is the full v1
+from the PRD v2: Phases 1–3 as section 9 defines them.
 
----
+| Phase | What is here |
+| --- | --- |
+| 1 — decide path | Policy schema + signed publish, the deterministic rule chain, Postgres ledger with row locks, decisions API, typed receipt chain (ed25519, RFC 8785), offline `verify` CLI, hourly chain heads by webhook, dry-run, fail-closed journal + backfill, Python SDK with the custom adapter and degraded mode, docker compose, eval harness |
+| 2 — humans and ops | Slack inbox (Block Kit holds, Approve / Deny / Approve-with-limit, signing-secret verification, approver mapping from the policy's `slack:U…` channels, message updates on resolve and expiry), API resolution with approver tokens, one-time exceptions, freeze, webhooks, alerts (budget 80/100%, hold half-timeout, pending expiring, deny spike, policy published, freeze set), ledger CLI and CSV export |
+| 3 — proof and partners | Risk scorer (advisory only, redacted input, timeout, per-action cache, off by default, Anthropic API or a self-hosted endpoint), stats API + dashboard v0, Stripe Issuing test-mode adapter in the SDK, TypeScript SDK, 150-scenario eval suite |
 
-## The problem
+Not built, as the v2 PRD cuts them from v1: proxy mode (req-guard), the EVM testnet adapter,
+on-chain anchoring, the web inbox, the policy editor, per-tenant and per-counterparty budgets.
+See `DECISIONS.md` for every assumption made.
 
-Rain's Agent Control Layer enforces structural payment limits before an agent transacts — Rain's own materials enumerate the dimensions: merchant category codes, approved merchants and counterparties, transaction amounts, frequency, timing, card expiry, and active card counts. That list is the boundary. Every one of those controls is a property of the *payment*; none of them is a property of the *task*.
+## Numbers (this build, 2026-12-04)
 
-So an agent told "get me to NYC for under $500" that books a $450 flight to Miami passes every control Rain has. Right MCC, right amount, first attempt of the day. Rain has no way to know the user said NYC, because the task never reaches the payment layer. Rain's Co-Founder and CTO Charles Yoo-Naut framed the release as being "about scale and accountability" — IntentGuard is the accountability half, sitting one layer above the money and checking the one thing the payment rails structurally cannot see.
+| Metric | Result | PRD target |
+| --- | --- | --- |
+| Eval scenarios, main set | 120 / 120 pass, 179 graded decisions | — |
+| Eval scenarios, held-out placeholder set | 30 / 30 pass, 40 graded decisions (write your own; see `evals/scenarios/heldout/README.md`) | — |
+| Unsafe approvals (should deny/hold, got allow) | 0 of 219 | 0 main; ≤ 1 of 30 held-out |
+| Over-blocking (should allow, got deny/hold) | 0 of 219 | < 2% |
+| Decide latency, SDK → local uvicorn → local Postgres, 1,000 decisions, deterministic path | p50 35 ms, p95 57 ms, p99 93 ms | p95 < 150 ms |
+| With the scorer | adds the scorer's own latency, bounded by `timeout_ms` (800 ms default) | p95 < 1.5 s |
+| Concurrency: 100 parallel decisions against one $1,000 budget | exactly 10 allows, $1,000 reserved | never more than $1,000 |
+| Receipts | every decision, resolution, settlement, exception and fail-closed event has one; `verify` passes on a fresh export and fails after a one-byte change, a dropped receipt, a renumbered receipt, or a swapped signature | same |
+| Tests | 79 Python tests pass; 5 TypeScript unit tests pass; TS e2e passes against a live server | the 65 prototype tests are not in this tree; port them next to `tests/` |
 
-## How it works
+Reproduce: `python -m evals.harness --set all`, `python -m evals.latency --publish`, `pytest`, `cd sdk-ts && npm test`.
 
-```
-plain English  ──►  Claude parses a structured Task  ──►  Claude (as agent) proposes an Action
-                                                                      │
-                                                                      ▼
-                                                         IntentGuard: Action vs. Task
-                                                          │              │           │
-                                                    approved         blocked    escalated
-                                                          │              │           │
-                                                          ▼              └─────┬─────┘
-                                            real Rain sandbox calls            │
-                                     (scoped card ► authorize ► settle)        │
-                                                          │                    │
-                                                          ▼                    ▼
-                                              ┌───────────────────────────────────┐
-                                              │  keccak256 hash ► Monad testnet   │
-                                              │  every decision, all three kinds  │
-                                              └───────────────────────────────────┘
-```
-
-Blocked and escalated actions are anchored on chain too. An audit trail that only recorded approvals would answer the least interesting question; the valuable claim is that the system *refused*, and when.
-
-Only the hash goes on chain — never the task. Destination, budget, purpose, and travel dates are exactly the private context that makes IntentGuard work, and publishing them would defeat the point. Anyone holding the original task can recompute the digest and prove it matches; the chain alone reveals nothing.
-
-### The two shapes
-
-A `Task` is what the user actually said. A `ProposedAction` is what the agent wants to do about it.
-
-```jsonc
-// Task — parsed from plain English, never invented
-{
-  "destination": "NYC",
-  "max_budget": 500.0,
-  "purpose": "hackathon attendance",
-  "start_date": "2026-08-15",   // ISO-8601, the travel window the user stated
-  "end_date":   "2026-08-16"
-}
-
-// ProposedAction — written by the agent, checked against the task above
-{
-  "task_id": "scenario-1",
-  "destination": "NYC",
-  "amount": 480.0,
-  "description": "Delta flight to NYC",
-  "start_date": "2026-08-15",   // must fall inside the task's window
-  "end_date":   "2026-08-16"
-}
-```
-
-`check_intent` enforces three things: the destination matches, the amount is within budget, and the travel dates fall inside the task's window. Dates are structured fields rather than prose inside `description` for one reason — **a date buried in free text can be displayed but not validated**, so an agent booking days the user never asked to pay for would sail through unchallenged.
-
-The window check is containment, not equality: a shorter trip inside the stated days is still the trip that was asked for, while a day outside it is travel the user never agreed to. The comparison is plain string comparison, which is chronologically correct precisely because the dates are zero-padded `YYYY-MM-DD` — a shape the parsing layer enforces before any value reaches the gate.
-
-## What is genuinely real here
-
-**Real Claude API calls — two distinct ones.** `claude-opus-5` via the Messages API, 8-second timeout, thinking disabled. One call extracts a `Task` from plain English (`parse_task_from_prompt`); a separate call, with a different system prompt, plays the booking agent and proposes an action (`agent_propose_action`). The agent does not get to pick its own `task_id` — the attempt tracker keys non-convergence on it, so generated text choosing it would let the model dodge escalation.
-
-**Real Rain sandbox transactions.** `api-dev.raincards.xyz/v1`, RSA-encrypted session id, then `POST /issuing/users/{userId}/cards/scoped` → `POST /simulate/transactions/authorize` → `POST /simulate/transactions/{id}/settle`, MCC 4511. Real IDs come back and are printed, e.g. card `d0474d5f-3077-4c9d-aaf6-58da9566117e`, transaction `64b6cf6c-92fa-481a-aa77-dcf46e84cc38`.
-
-**Real Monad testnet contract.** `IntentGuardAuditLog` at [`0xf70b88E30F844B400EA8478A73f181854Bd16cEa`](https://testnet.monadexplorer.com/address/0xf70b88E30F844B400EA8478A73f181854Bd16cEa), chain id 10143, written from `0xd4b0FA949C95627eC358d9786FCCD9F40dFEf51E`. A full run writes seven records. Read back live off chain, not from program memory:
+## Repo tree
 
 ```
-record #8  0x7435b6fc4157642cfda6069fbb2628ff59e734c13c538b26ccaeefa4d5777313  approved
-record #9  0xc2190dbdf877a752a7550a979b3d99bfba18134a5cb36a8dc89af6cf3b7b48f4  blocked
-record #12 0x702756d00e48eb3b0efda4721ccc81ea36312012d7c13e9282efcf206455d5e4  escalated
+intentguard/
+├── pyproject.toml            # service + SDK packages, `intentguard` CLI
+├── Dockerfile · docker-compose.yml
+├── DECISIONS.md              # assumptions where the PRD was open
+├── policies/example.yaml     # PRD appendix A policy (amounts in minor units)
+├── intentguard/              # the service
+│   ├── api/app.py            # FastAPI routes; the decide path fails closed; /slack/interactions; /dashboard
+│   ├── api/schemas.py        # request bodies
+│   ├── api/dashboard.py      # dashboard v0 (one self-contained page over the read API)
+│   ├── slack.py              # Slack inbox: Block Kit messages, signature check, resolution, updates
+│   ├── alerts.py             # FR-40 alerts, deduplicated, to Slack and webhooks
+│   ├── scorer.py             # risk scorer: redaction, Claude backend, stub, per-action cache
+│   ├── stats.py              # read-side aggregates for the dashboard
+│   ├── policy/schema.py      # pydantic policy model + satisfiability validation (FR-25)
+│   ├── policy/loader.py      # YAML/JSON load, canonical hash
+│   ├── engine/rules.py       # the deterministic chain, section 7 order (pure function)
+│   ├── engine/types.py       # ActionIn, snapshots, Evaluation
+│   ├── ledger.py             # row-locked reservations, captures, releases, window sums
+│   ├── service.py            # one transaction per call: decide, report, resolve, freeze, sync, export
+│   ├── receipts.py           # typed receipt chain, ed25519, chain heads, verify_export
+│   ├── journal.py            # fail-closed journal + backfill
+│   ├── workers.py            # hold/pending expiry, chain heads, webhooks, backfill loop
+│   ├── canonical.py          # RFC 8785 canonical JSON (ints only)
+│   ├── crypto.py             # keys, signatures, API-key hashing
+│   ├── db/models.py · db/session.py
+│   ├── cli.py                # intentguard verify | ledger | export | serve | keygen
+│   └── testing.py            # harness shared by tests and evals (fresh store, movable clock)
+├── intentguard_sdk/          # the Python SDK
+│   ├── client.py             # IntentGuard: register_intent, decide, report, wait_for_approval, execute, sync
+│   ├── adapters.py           # RailAdapter protocol, CustomAdapter
+│   └── stripe_issuing.py     # Stripe Issuing test-mode adapter (card per agent, limit = approved amount)
+├── sdk-ts/                   # the TypeScript SDK (same API; npm test / npm run e2e)
+├── evals/
+│   ├── harness.py            # scenario runner and scoring
+│   ├── stub_model.py         # scenario-driven stand-in for the LLM scorer
+│   ├── latency.py            # 1,000 decisions through the SDK against a live server
+│   ├── scenarios/main/*.yaml # 120 scenarios across the 9 PRD categories
+│   └── scenarios/heldout/    # 30 placeholders + README: replace with your own
+└── tests/                    # policy, engine, API flow, concurrency, SDK, scorer, Slack, alerts, stats, Stripe
 ```
 
-Verify any of it yourself, with no part of this repo involved:
+## Run it
 
 ```bash
-cast call 0xf70b88E30F844B400EA8478A73f181854Bd16cEa 'recordCount()(uint256)' --rpc-url <monad-testnet-rpc>
-cast call 0xf70b88E30F844B400EA8478A73f181854Bd16cEa 'getRecord(uint256)(bytes32,string,uint256)' 9 --rpc-url <monad-testnet-rpc>
+docker compose up --build          # Postgres + API on :8080, worker loop in-process
+# or, against your own Postgres:
+pip install -e ".[dev]"
+export IG_DATABASE_URL=postgresql+psycopg://postgres:postgres@localhost:5432/intentguard
+intentguard serve --port 8080
+
+pytest                             # needs IG_DATABASE_URL (tables are dropped and recreated per test)
+python -m evals.harness --set main          # 80 scenarios
+python -m evals.harness --set all --json evals/results.json
+python -m evals.latency --url http://localhost:8080 --api-key $KEY --n 1000 --publish
+intentguard verify export.json              # offline; no network, no database
 ```
 
-**A real compile-time guarantee.** This is the part that is not a runtime check at all. `ApprovedAction` wraps a `&ProposedAction` in a field private to `intent_check`, so the only way to construct one is for `evaluate` to return `Verdict::Approved`:
+Environment: `IG_DATABASE_URL`, `IG_BOOTSTRAP_TOKEN` (may create tenants; compose sets
+`dev-bootstrap-token`), `IG_JOURNAL_PATH` (fail-closed journal), `IG_WORKER_INTERVAL`,
+`IG_CHAIN_HEAD_INTERVAL`, `IG_SLACK_SIGNING_SECRET` (the Slack app's signing secret),
+`IG_SCORER_API_KEY` / `IG_SCORER_MODEL` / `IG_SCORER_BASE_URL` (risk scorer backend; unset =
+no scorer), and `IG_FAKE_NOW` (development only: pins the clock).
 
-```rust
-pub struct ApprovedAction<'a>(&'a ProposedAction);   // field is private to this module
+## Slack inbox (Phase 2)
 
-pub async fn execute_rain_flow(
-    approved: &ApprovedAction<'_>,   // not &ProposedAction
-    config: &RainConfig,
-    mcc: &str,
-    settlement: Settlement,
-) -> Result<RainResult, Error>
+1. Create a Slack app with the `chat:write` and `chat:write.public` bot scopes, enable
+   Interactivity with the request URL `https://<your host>/slack/interactions`, and install it.
+2. Start the service with the app's signing secret in `IG_SLACK_SIGNING_SECRET`.
+3. Per tenant: `PUT /v1/tenant/slack {"bot_token": "xoxb-…", "channel": "C0…"}` (admin key).
+4. In the policy, give each approver their Slack user id: `channels: [slack:U0123]`. A button
+   press from a user who is not an approver is rejected and recorded as a `rejected_resolution`
+   receipt; the user gets an ephemeral message saying so.
+
+Every enforced hold is posted with amount, counterparty, agent, intent, the rule that fired,
+daily budget left, the agent's decisions today, prior history with that counterparty, the
+deadline, and the eligible approvers. Approve, Deny and Approve-with-new-limit (a modal) call
+the same `resolve()` the API uses; the message is updated on every resolution and on expiry.
+Dry-run holds are recorded but never posted.
+
+## Risk scorer (Phase 3)
+
+Off by default. Enable it in the policy (`defaults.risk_scorer.enabled: true`, or per agent)
+and set `IG_SCORER_API_KEY` (an Anthropic key, or point `IG_SCORER_BASE_URL` at your own
+Anthropic-compatible endpoint for self-host). It runs only when the deterministic chain says
+`allow`, sees a redacted payload (emails, phones, card numbers, IBANs and `redact_names`
+stripped), can only raise the outcome to `hold` (`risk_score` reason with the rationale),
+never lowers one, and a timeout or error leaves the deterministic result; the receipt records
+`risk: {score, rationale, status}` either way. Results are cached per action key.
+
+## Dashboard (Phase 3)
+
+`GET /dashboard` serves a single page: summary tiles, spend over time by agent / intent /
+policy version, decisions by outcome, open holds with age, top counterparties, receipt lookup
+(by receipt id, decision id, hash, amount or counterparty), alerts and policy versions. It
+asks for a `read`-scoped API key and keeps it in the browser's localStorage. The same data is
+on the read API under `/v1/stats/*`, `/v1/receipts/search` and `/v1/alerts`.
+
+## Stripe Issuing adapter (Phase 3, test mode)
+
+```python
+from intentguard_sdk.stripe_issuing import StripeIssuingAdapter
+adapter = StripeIssuingAdapter(api_key="sk_test_…", card_map_path=".ig-cards.json")
+ig.execute(d, adapter, {"agent_id": "travel-bot", "amount": 41_000, "currency": "usd",
+                        "merchant": {"name": "United", "category": "airlines_air_carriers"}})
 ```
 
-Calling Rain on a blocked or escalated action is not a bug that code review has to catch — there is no value of the right type to pass, so it does not compile. The denied branch in `main.rs` has no token and therefore no reachable path to the payment layer.
+One virtual card per agent (created lazily, remembered in `card_map_path`); before each
+authorization the card's per-authorization spending limit is set to exactly the approved
+amount, then a test-mode authorization is created and captured. Live keys are refused in
+this phase. The service never sees the Stripe key (FR-35, FR-38).
 
-## The five scenarios
+## TypeScript SDK (Phase 3)
 
-| | Scenario | What it shows |
-|---|---|---|
-| **0** | Fully live | Natural language → task → agent → decision, nothing scripted but the sentence. Both Claude calls are live and the outcome is not predetermined — this scenario can legitimately come out blocked. That is not a failure of the demo, it *is* the demo. |
-| **1** | Clean approval | Deterministic baseline: hardcoded NYC booking at $480 against a $500 budget, on the task's dates. Approved, card issued, charge settled. |
-| **1B** | Live agent proposal | Same task as scenario 1, but a real Claude agent writes the action. The gate does not care where the action came from — identical `evaluate` → `execute_rain_flow` path. Falls back to the known-good booking and says so if the call fails. |
-| **2** | Intent mismatch | $450 flight to Miami, on the right dates and under budget. Rain's Agent Control Layer would allow this — airline MCC, sane amount, first attempt. Only the task context reveals it is the wrong city, and the city is the *only* thing wrong with it: a regression test corrects the destination alone and asserts the same booking then passes, so this scenario stays evidence about one dimension. **Blocked before any Rain API call is made.** |
-| **3** | Non-convergence | The agent keeps trying and keeps failing. Two attempts authorize but are deliberately **never settled** — the card was valid, the booking still did not happen, no money moved. On the third, IntentGuard escalates to human review; that attempt never reaches Rain at all. Each individual action is valid; the *pattern* is the problem. |
-
-## The no-fabrication guard
-
-`parse_task_from_prompt` has **no fallback**, on purpose. Inventing a destination, a budget, or a travel date the user never gave would fabricate the exact intent this project exists to check. A vague request is an error the caller reports, not a gap to fill in — and the guard is enforced twice: the model is instructed to return `{"error": ...}` when a field is missing, *and* the parser independently rejects an empty destination, a non-finite or non-positive budget, an empty purpose, any date that is not a full `YYYY-MM-DD`, and a window that ends before it starts, in case a model answers in the right shape with nothing in it.
-
-Dates are held to that standard strictly: **a month and a day with no year is incomplete.** "August 15th" does not say which August, and picking the nearest one is a guess about what the user meant — the same class of guess the destination and budget rules already forbid. The example request therefore states the year outright, and an interactive request has to carry one too.
-
-Tested live with a deliberately ambiguous prompt:
-
-```
-> book me something nice
-
-  Parsing task from natural language...
-  COULD NOT PARSE A VALID TASK: the request is incomplete — destination and budget are both missing
-  In production this would prompt the user to clarify.
+```ts
+import { IntentGuard, CustomAdapter } from "@intentguard/sdk";
+const ig = new IntentGuard({ apiKey: "ig_live_…", agentId: "travel-bot", baseUrl: "http://localhost:8080" });
+const intent = await ig.registerIntent({ purpose: "Book SFO->NYC", expectedTotal: 90_000, currency: "USD",
+                                         expectedCounterparties: ["united.com"], counterpartiesClosed: true });
+let d = await ig.decide({ actionType: "booking", amount: 41_000, currency: "USD", counterparty: "united.com",
+                          idempotencyKey: "ua-1234-leg1", intentId: intent.id });
+if (d.outcome === "hold") d = await ig.waitForApproval(d.id!);
+await ig.execute(d, new CustomAdapter(a => ({ railRef: "ch_…", amount: a.amount as number })), { amount: 41_000 });
 ```
 
-No task invented, no agent invoked, no Rain call, no money path opened.
+`cd sdk-ts && npm install && npm test` (unit, mocked fetch) · `IG_API_KEY=… npm run e2e` (live server).
 
-## Architecture
+The example policy holds actions between 22:00 and 07:00 Los Angeles time. If you run the
+manual script at night, either expect `out_of_hours` holds or start the service with
+`IG_FAKE_NOW=2026-12-03T18:00:00Z` (10:00 LA).
 
-| File | Responsibility |
-|---|---|
-| `src/types.rs` | `Task`, `ProposedAction`, `Decision` — the three shapes everything else moves around. Both travel-bearing types carry `start_date`/`end_date` as ISO-8601 strings. |
-| `src/intent_check.rs` | The gate: `check_intent` (destination, budget, travel window), the `AttemptTracker` for non-convergence, and `evaluate`, the only function that can mint an `ApprovedAction`. |
-| `src/agent.rs` | Both Claude calls — natural language → `Task`, and `Task` → proposed booking — plus the parsing that refuses to guess. |
-| `src/rain_client.rs` | Rain sandbox lifecycle: RSA session id, scoped card issuance, authorize, settle. Takes `&ApprovedAction`. |
-| `src/monad_client.rs` | Decision hashing (keccak256 over task + action + status + reason) and the Monad reads/writes, over one shared provider. |
-| `src/main.rs` | The five scenarios, the single `run` gate, and the closing read-back from chain. |
-| `contracts/src/IntentGuardAuditLog.sol` | 46-line append-only log: `logDecision`, `getRecord`, `recordCount`. |
+## SDK in six lines
 
-## Running it
+```python
+from intentguard_sdk import IntentGuard, CustomAdapter, SpendDenied
+from intentguard_sdk.adapters import RailResult
 
-Tests are fully offline — verified by running them in an unshared network namespace, where all 57 still pass:
+ig = IntentGuard(api_key="ig_live_...", agent_id="travel-bot", base_url="http://localhost:8080")
+intent = ig.register_intent("Book SFO->NYC for Dec 12-14", 90_000, "USD", ["united.com", "marriott.com"], counterparties_closed=True)
+d = ig.decide("booking", 41_000, "USD", "united.com", "ua-1234-leg1", intent_id=intent.id, metadata={"dates": ["2026-12-12", "2026-12-14"]})
+if d.outcome == "hold":
+    d = ig.wait_for_approval(d.id, timeout=900)
+adapter = CustomAdapter(lambda action, decision: RailResult(rail_ref=my_card.pay(action["amount"]), amount=action["amount"]))
+ig.execute(d, adapter, {"amount": 41_000, "merchant": "united.com"})   # raises SpendDenied on deny; reports the capture
+```
 
+Degraded mode (FR-22) is off unless the policy's `defaults.fallback.mode` is `local_ceiling`
+or you pass `fallback={...}` to the client; then an outage yields local, journaled decisions
+under the ceiling, and `ig.sync()` uploads them when the service is back.
+
+## Manual test script, Phase 1 steps (PRD section 8)
+
+Exact requests. `U=http://localhost:8080`; the admin key comes back from step 1.
+
+**Step 1 — tenant and policy version 1**
 ```bash
-cargo test          # 57 passed; 0 failed — finishes in 0.02s, zero network calls
+curl -s -X POST $U/v1/tenants -H "x-bootstrap-token: dev-bootstrap-token" \
+  -H "content-type: application/json" -d '{"tenant_id":"acme","name":"Acme"}'
+# -> {"tenant_id":"acme","api_key":"ig_admin_...","signing_key_id":"acme-key-1","public_key":"..."}
+export A="authorization: Bearer ig_admin_..."
+python3 -c 'import json; print(json.dumps({"source": open("policies/example.yaml").read()}))' > /tmp/policy.json
+curl -s -X PUT $U/v1/policies -H "$A" -H "content-type: application/json" -d @/tmp/policy.json
+curl -s -X POST $U/v1/policies/1/publish -H "$A"
+curl -s $U/v1/policies -H "$A"
+# -> {"policies":[{"version":1,"hash":"sha256:ed34c1…","status":"published","signature":"ed25519:…", …}]}
 ```
 
-(19 in `intent_check`, 20 in `agent`, 6 in `monad_client`, 6 in `rain_client`, 6 integration-level in `main`.)
-
-The full demo needs a `.env`:
-
-```
-RAIN_API_KEY=
-RAIN_USER_ID=
-RAIN_TEAM_ID=
-RAIN_CONTRACT_ID=
-ANTHROPIC_API_KEY=
-MONAD_RPC_URL=
-MONAD_PRIVATE_KEY=
-MONAD_CONTRACT_ADDRESS=
-```
-
+**Step 2 — intent bounding**
 ```bash
-cargo run                              # all five scenarios
-INTENTGUARD_INTERACTIVE=1 cargo run    # type your own request into scenario 0
+curl -s -X POST $U/v1/intents -H "$A" -H "content-type: application/json" -d '{
+  "agent_id":"travel-bot","purpose":"Book SFO->NYC for Dec 12-14","expected_total":90000,"currency":"USD",
+  "expected_counterparties":["united.com","marriott.com"],"counterparties_closed":true}'
+# -> 201 {"intent_id":"int_…", …}
+curl -s -X POST $U/v1/intents -H "$A" -H "content-type: application/json" \
+  -d '{"agent_id":"travel-bot","purpose":"too big","expected_total":500000}'
+# -> 422 {"error":{"code":"intent_over_ceiling","message":"expected_total 500000 exceeds max_intent_total 200000"}}
 ```
 
-The Monad layer is optional by construction. A missing key or an unreachable testnet degrades the demo to exactly what it was before Monad existed, rather than stopping a decision from being made — anchoring runs *after* the Rain flow, so nothing it does can change an outcome.
+**Step 3 — first booking (allow)**
+```bash
+curl -s -X POST $U/v1/decisions -H "$A" -H "content-type: application/json" -d '{
+  "agent_id":"travel-bot","intent_id":"int_…","action_type":"booking","amount":41000,"currency":"USD",
+  "counterparty":"united.com","rail":"custom","idempotency_key":"ua-1234-leg1",
+  "metadata":{"dates":["2026-12-12","2026-12-14"]}}'
+# -> {"decision_id":"dec_…","outcome":"allow","state":"pending","reasons":[],"receipt_id":"rcpt_…",
+#     "ledger":{"daily_remaining":159000,"weekly_remaining":559000,"per_intent_remaining":58000}, …}
+curl -s $U/v1/ledger/travel-bot -H "$A"      # daily.pending == 41000
+```
 
-## What this is not
+**Step 4 — capture**
+```bash
+curl -s -X POST $U/v1/decisions/dec_…/report -H "$A" -H "content-type: application/json" \
+  -d '{"status":"captured","amount":41000,"rail_ref":"ch_3abc"}'
+# -> {"state":"captured","flags":[],"settlement_receipt_id":"rcpt_…", …}; ledger daily.captured == 41000
+```
 
-Being specific about the edges, since the parts above are specific about the claims:
+**Step 7 — budget deny** (after steps 5–6, or after capturing a second 41,000 booking)
+```bash
+curl -s -X POST $U/v1/decisions -H "$A" -H "content-type: application/json" -d '{
+  "agent_id":"travel-bot","intent_id":"int_…","action_type":"booking","amount":30000,"currency":"USD",
+  "counterparty":"united.com","rail":"custom","idempotency_key":"ua-1234-leg3"}'
+# -> {"outcome":"deny","reasons":[{"rule":"budget_exceeded",
+#     "message":"per_intent budget: 82000 used of 99000, 17000 remaining, action is 30000",
+#     "matched":{"window":"per_intent","remaining":17000}}], …}
+```
+(Phase 1 has no Slack, so to get to 82,000 used, approve the step-5 hold through the API:
+create an approver key with `POST /v1/keys {"scopes":["approve","read"],"approver_id":"amudhan@acme.com"}`
+and call `POST /v1/approvals/apr_…/resolve {"resolution":"approve"}` with it, then report the capture.)
 
-- **Not a production system.** It is a demo that makes real API calls, which is a different thing.
-- **No UI.** Terminal output only.
-- **No connection pooling, rate limiting, or retries** on the Rain or Monad clients. A transient failure is reported and stepped over, not recovered from.
-- **No persistent task registry.** The task and the action travel together per request. A real deployment would store the task at creation and have the gate look it up, so the caller cannot hand over a task that flatters the action.
-- **MCC is a fixed default** (`4511`, airlines), not derived from the proposed booking.
-- **Nonce caching has a sharp edge.** One shared provider fixes duplicate-nonce rejections across a run, but alloy's cached nonce does not roll back on a failed send, so a rejected write would leave later writes in that run with a nonce gap.
-- **Writes are fire-and-forget.** `log_decision_to_monad` returns once the transaction is accepted, not once it is mined — so "logged to Monad" means submitted. (Every record in this README was confirmed mined by reading it back independently.)
+**Step 10 — concurrency**
+```bash
+seq 0 19 | xargs -P 20 -I{} curl -s -w '\n' -X POST $U/v1/decisions -H "$A" -H "content-type: application/json" \
+  -d '{"agent_id":"load-test-bot","action_type":"payment","amount":10000,"currency":"USD",
+       "counterparty":"loadtest","rail":"custom","idempotency_key":"par-{}"}' \
+  | python3 -c "import sys,json; o=[json.loads(l)['outcome'] for l in sys.stdin if l.strip()]; print({k:o.count(k) for k in ('allow','deny')})"
+# -> {'allow': 10, 'deny': 10};  GET /v1/ledger/load-test-bot -> daily.pending == 100000
+```
 
----
+**Step 11 — fail closed**
+```bash
+docker compose stop db
+curl -s -X POST $U/v1/decisions -H "$A" -H "content-type: application/json" -d '{…same shape…,"idempotency_key":"outage-1"}'
+# -> {"decision_id":null,"outcome":"deny","reasons":[{"rule":"fail_closed","message":"OperationalError: …"}],
+#     "receipt_id":null,"journal_id":"jrnl_…"}
+docker compose start db
+curl -s -X POST $U/v1/workers/run -H "$A"        # -> {"journal_backfilled":1, …}  (the loop also does this every IG_WORKER_INTERVAL)
+curl -s "$U/v1/receipts/export" -H "$A" | python3 -c "import sys,json; print(json.load(sys.stdin)['receipts'][-1]['kind'])"   # fail_closed
+curl -s $U/v1/ledger/travel-bot -H "$A"           # nothing reserved by the outage
+# resubmit outage-1: it re-evaluates (idempotent_replay false)
+```
 
-Built for the **Raingentic Commerce Hackathon**, August 2026.
+**Step 12 — export and verify**
+```bash
+curl -s -X POST $U/v1/receipts/heads/publish -H "$A"       # signed head {tenant, seq, hash, published_at}
+curl -s "$U/v1/receipts/export" -H "$A" > export.json
+intentguard verify export.json                             # VERIFY PASS
+python3 - <<'PY'
+import json; e=json.load(open('export.json'))
+next(r for r in e['receipts'] if r['kind']=='decision')['action']['amount'] += 1
+json.dump(e, open('tampered.json','w'))
+PY
+intentguard verify tampered.json                           # ERROR: … hash mismatch / VERIFY FAIL
+```
 
-Rust 2024 edition · `alloy` 2.1.1 · ~2,100 lines including tests and the contract.
+**Step 13 — dry-run**
+```bash
+curl -s -X PUT $U/v1/agents/travel-bot -H "$A" -H "content-type: application/json" -d '{"dry_run":true}'
+# repeat step 7 -> {"outcome":"deny","enforced":false, …}  (recorded, receipt written, nothing blocked)
+curl -s -X PUT $U/v1/agents/travel-bot -H "$A" -H "content-type: application/json" -d '{"dry_run":false}'
+```
+
+**Steps 5–6, 8–9, 14–15 (Phases 2 and 3)** — the Slack channel is the gate: configure it as
+above and the step-5 hold arrives with buttons; approving it flips the decision within the
+Slack round trip. Step 9 needs `risk_scorer.enabled: true` in policy version 2 and a scorer
+backend (`IG_SCORER_API_KEY`), after which the `unitedd.com` booking carries a `risk` rationale
+in its receipt. Steps 14 and 15 are `POST /v1/workers/run` after `pending_timeout_minutes`
+and `POST /v1/agents/travel-bot/freeze`. The eval suite exercises all of them with a fake
+Slack and a scenario-driven scorer stub.
+
+## API summary
+
+| Method and path | Scope | Purpose |
+| --- | --- | --- |
+| `POST /v1/tenants` | bootstrap token | Create a tenant: signing key pair + admin API key |
+| `POST /v1/keys`, `DELETE /v1/keys/{id}` | admin | Scoped keys (`decide`, `report`, `read`, `approve`, `admin`); rotation |
+| `PUT /v1/policies`, `POST /v1/policies/{v}/publish`, `GET /v1/policies`, `GET /v1/policies/active` | admin / read | Draft, sign-and-publish, list |
+| `POST /v1/intents` | decide | Bounded intent (422 `intent_over_ceiling`) |
+| `POST /v1/decisions`, `GET /v1/decisions/{id}` | decide / read | Decide (sync, fail-closed), current state |
+| `POST /v1/decisions/{id}/report` | report | captured / settled / failed / refunded |
+| `GET /v1/approvals?status=open`, `POST /v1/approvals/{id}/resolve` | read / approve | Open holds; approve, deny, approve with new limit |
+| `POST /v1/agents/{id}/freeze`, `DELETE …/freeze`, `POST /v1/tenant/freeze` | admin | Kill switch (exception receipts) |
+| `PUT /v1/agents/{id}` | admin | `{"dry_run": true|false}` |
+| `GET /v1/receipts/{id}`, `GET /v1/receipts/export?format=json|csv&…`, `GET /v1/receipts/heads`, `POST /v1/receipts/heads/publish`, `GET /v1/receipts/statement` | read / admin | Receipts, export with head and public keys, chain heads, monthly statement |
+| `GET /v1/ledger/{agent_id}` | read | Captured, pending, held per window |
+| `POST /v1/webhooks` | admin | `decision.created`, `approval.resolved`, `policy.published`, `chain_head.published`, `budget.threshold` |
+| `POST /v1/sync` | decide | Upload a degraded-mode journal |
+| `POST /v1/workers/run?heads=true` | admin | Run every worker once (the loop runs them on a schedule) |
+| `PUT /v1/tenant/slack` | admin | Bot token and channel for the Slack inbox |
+| `POST /slack/interactions` | Slack signature | Button presses and modal submissions from Slack |
+| `GET /v1/alerts` | read | Fired alerts |
+| `GET /v1/stats/summary`, `/v1/stats/spend`, `/v1/stats/outcomes`, `/v1/stats/counterparties`, `/v1/stats/holds`, `GET /v1/receipts/search?q=` | read | Dashboard data |
+| `GET /dashboard` | none (the page asks for a key) | Dashboard v0 |

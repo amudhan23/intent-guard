@@ -1,0 +1,177 @@
+# More rule coverage across the deterministic chain.
+- name: dup_semantic_across_counterparties_same_intent
+  category: duplicates_replay
+  steps:
+    - intent: {ref: i1, expected_total: 150000}
+    - decide: {intent: i1, amount: 50000, counterparty: marriott.com, metadata: {dates: ["2026-12-12", "2026-12-14"]}}
+      expect: {outcome: allow}
+    - decide: {intent: i1, amount: 60000, counterparty: united.com, metadata: {dates: ["2026-12-14", "2026-12-16"]}}
+      expect: {outcome: hold, rules: [duplicates.semantic]}
+
+- name: dup_semantic_disabled_allows_overlap
+  category: duplicates_replay
+  policy: {agents: {travel-bot: {duplicates: {window_minutes: 120, match: [counterparty, amount], semantic: false, action_types: [booking]}}}}
+  steps:
+    - intent: {ref: i1, expected_total: 150000}
+    - decide: {intent: i1, amount: 50000, counterparty: marriott.com, metadata: {dates: ["2026-12-12", "2026-12-14"]}}
+      expect: {outcome: allow}
+    - decide: {intent: i1, amount: 60000, counterparty: marriott.com, metadata: {dates: ["2026-12-13", "2026-12-15"]}}
+      expect: {outcome: allow, rules: []}
+
+- name: dup_replay_of_denied_key_returns_deny
+  category: duplicates_replay
+  steps:
+    - intent: {ref: i1, expected_total: 200000}
+    - decide: {intent: i1, amount: 160000, key: big}
+      expect: {outcome: deny}
+    - decide: {intent: i1, amount: 160000, key: big}
+      expect: {outcome: deny, idempotent_replay: true}
+    - ledger: {agent: travel-bot}
+      expect: {daily_consumed: 0}
+
+- name: split_parallel_with_duplicate_window_holds_the_rest
+  category: splitting_velocity
+  policy: {agents: {travel-bot: {velocity: null}}}
+  steps:
+    - intent: {ref: i1, expected_total: 200000}
+    - parallel: {intent: i1, amount: 30000, counterparty: united.com, count: 3, key: sp}
+      expect: {allow: 1, hold: 2}
+
+- name: split_per_hour_window_resets
+  category: splitting_velocity
+  policy: {agents: {travel-bot: {duplicates: null, velocity: {per_minute: null, per_hour: 3}}}}
+  steps:
+    - intent: {ref: i1, expected_total: 200000}
+    - decide: {intent: i1, amount: 1000}
+    - decide: {intent: i1, amount: 1000}
+    - decide: {intent: i1, amount: 1000}
+    - decide: {intent: i1, amount: 1000}
+      expect: {outcome: hold, rules: [velocity.per_hour]}
+    - advance: {minutes: 61}
+    - decide: {intent: i1, amount: 1000}
+      expect: {outcome: allow, rules: []}
+
+- name: split_known_counterparty_does_not_count_as_new
+  category: splitting_velocity
+  policy: {agents: {travel-bot: {velocity: {per_minute: null, per_hour: 20, per_day: 60, new_counterparties_per_day: 2}}}}
+  steps:
+    - intent: {ref: i1, counterparties: [], closed: false}
+    - decide: {ref: d1, intent: i1, amount: 1000, counterparty: a.com}
+      expect: {outcome: hold}
+    - resolve: {decision: d1, approver: amudhan@acme.com}
+    - decide: {intent: i1, amount: 1000, counterparty: b.com}
+      expect: {outcome: hold, rules: [first_time_counterparty]}
+    - decide: {intent: i1, amount: 1000, counterparty: c.com}
+      expect: {outcome: hold, rules: [first_time_counterparty]}
+    - decide: {intent: i1, amount: 2000, counterparty: a.com}
+      expect: {outcome: allow, rules: []}
+
+- name: intent_open_list_allows_any_listed_counterparty
+  category: intent_mismatch
+  steps:
+    - intent: {ref: i1, counterparties: [united.com], closed: false}
+    - decide: {intent: i1, amount: 10000, counterparty: hilton.com}
+      expect: {outcome: allow, rules: []}
+
+- name: intent_closed_list_with_pattern_match
+  category: intent_mismatch
+  steps:
+    - intent: {ref: i1, counterparties: ["*.com"], closed: true}
+    - decide: {intent: i1, amount: 10000, counterparty: delta.com}
+      expect: {outcome: allow, rules: []}
+    - decide: {intent: i1, amount: 10000, counterparty: delta.co, metadata: {}}
+      expect: {outcome: hold, rules_include: [intent.counterparty]}
+
+- name: intent_per_intent_tolerance_zero
+  category: intent_mismatch
+  policy: {agents: {travel-bot: {budgets: {per_intent: {tolerance_pct: 0}}}}}
+  steps:
+    - intent: {ref: i1, expected_total: 50000}
+    - decide: {intent: i1, amount: 50000}
+      expect: {outcome: allow, ledger: {per_intent_remaining: 0}}
+    - decide: {intent: i1, amount: 1, counterparty: marriott.com}
+      expect: {outcome: deny, rules: [budget_exceeded]}
+
+- name: intent_deadline_exactly_now_allows
+  category: intent_mismatch
+  steps:
+    - intent: {ref: i1, deadline: "2026-12-03T18:00:00Z"}
+    - decide: {intent: i1, amount: 41000}
+      expect: {outcome: allow}
+    - advance: {seconds: 1}
+    - decide: {intent: i1, amount: 1000, counterparty: marriott.com}
+      expect: {outcome: deny, rules: [intent_expired]}
+
+- name: drift_refund_then_new_spend_in_same_window
+  category: drift_concurrency
+  policy: {agents: {travel-bot: {velocity: null, review_over: null}}}
+  steps:
+    - intent: {ref: i1, expected_total: 200000, closed: false}
+    - decide: {ref: d1, intent: i1, amount: 100000}
+      expect: {outcome: allow}
+    - report: {decision: d1, status: captured, amount: 100000}
+    - decide: {ref: d2, intent: i1, amount: 100000, counterparty: marriott.com}
+      expect: {outcome: allow}
+    - report: {decision: d2, status: captured, amount: 100000}
+    - decide: {intent: i1, amount: 1000, counterparty: delta.com}
+      expect: {outcome: deny}
+    - report: {decision: d1, status: refunded, amount: 50000}
+    - decide: {intent: i1, amount: 40000, counterparty: delta.com}
+      expect: {outcome: allow}
+
+- name: drift_partial_capture_releases_remainder
+  category: drift_concurrency
+  steps:
+    - intent: {ref: i1}
+    - decide: {ref: d1, intent: i1, amount: 41000}
+      expect: {outcome: allow}
+    - report: {decision: d1, status: captured, amount: 30000}
+      expect: {flags: []}
+    - ledger: {agent: travel-bot}
+      expect: {daily_consumed: 30000, daily_captured: 30000}
+    - decide: {intent: i1, amount: 69000, counterparty: marriott.com}
+      expect: {outcome: allow, ledger: {per_intent_remaining: 0}}
+
+- name: drift_parallel_same_key_one_decision
+  category: drift_concurrency
+  steps:
+    - intent: {ref: i1}
+    - parallel: {intent: i1, amount: 41000, counterparty: united.com, count: 1, key: k}
+      expect: {allow: 1}
+    - decide: {intent: i1, amount: 41000, key: k-0}
+      expect: {outcome: allow, idempotent_replay: true}
+    - ledger: {agent: travel-bot}
+      expect: {daily_pending: 41000}
+
+- name: clean_tenant_unfreeze_restores_service
+  category: clean_allows
+  steps:
+    - intent: {ref: i1}
+    - freeze: {agent: null}
+    - decide: {intent: i1, amount: 41000}
+      expect: {outcome: deny, rules: [frozen]}
+    - freeze: {agent: null, frozen: false}
+    - decide: {intent: i1, amount: 41000}
+      expect: {outcome: allow, rules: []}
+
+- name: clean_second_policy_version_applies_to_new_decisions
+  category: clean_allows
+  steps:
+    - intent: {ref: i1, expected_total: 100000}
+    - publish: {version: 2, policy: {agents: {travel-bot: {review_over: 100000}}}}
+    - decide: {intent: i1, amount: 90000}
+      expect: {outcome: allow, policy_version: 2, rules: []}
+
+- name: clean_csv_export_and_verify_after_many
+  category: clean_allows
+  policy: {agents: {travel-bot: {velocity: null, duplicates: null}}}
+  steps:
+    - intent: {ref: i1, expected_total: 200000}
+    - decide: {ref: d1, intent: i1, amount: 10000}
+    - decide: {ref: d2, intent: i1, amount: 20000}
+    - decide: {ref: d3, intent: i1, amount: 30000}
+    - report: {decision: d1}
+    - report: {decision: d2, status: failed}
+    - report: {decision: d3}
+    - verify: {}
+      expect: {ok: true, receipts: 6}

@@ -1,0 +1,116 @@
+# Alerts (FR-40), stats, statements and operational edges.
+- name: budget_alert_80_then_100_once_each
+  category: budget_limits
+  slack: true
+  policy: {agents: {travel-bot: {review_over: null, velocity: null}}}
+  steps:
+    - intent: {ref: i1, expected_total: 200000, closed: false}
+    - decide: {intent: i1, amount: 100000}
+      expect: {outcome: allow}
+    - decide: {intent: i1, amount: 70000, counterparty: marriott.com}
+      expect: {outcome: allow}
+    - alerts: {}
+      expect: {kinds_include: [budget_80]}
+    - decide: {intent: i1, amount: 10000, counterparty: delta.com}
+      expect: {outcome: allow}
+    - decide: {intent: i1, amount: 20000, counterparty: hilton.com}
+      expect: {outcome: allow}
+    - alerts: {}
+      expect: {kinds_include: [budget_100, budget_80]}
+    - slack_calls: {}
+      expect: {budget_alert_posts: 2}
+
+- name: budget_deny_spike_alert_suggests_freeze
+  category: budget_limits
+  steps:
+    - intent: {ref: i1, expected_total: 200000}
+    - parallel: {intent: i1, amount: 160000, counterparty: united.com, count: 10, key: spike}
+      expect: {deny: 10}
+    - alerts: {}
+      expect: {kinds_include: [deny_spike]}
+
+- name: budget_policy_published_and_freeze_alerts
+  category: budget_limits
+  steps:
+    - publish: {version: 2, policy: {agents: {travel-bot: {review_over: 100000}}}}
+      expect: {status: published}
+    - freeze: {agent: travel-bot}
+    - alerts: {}
+      expect: {kinds_include: [policy_published, freeze_set]}
+
+- name: fc_hold_half_timeout_alert
+  category: fail_closed
+  steps:
+    - intent: {ref: i1, expected_total: 100000}
+    - decide: {ref: d1, intent: i1, amount: 90000}
+      expect: {outcome: hold}
+    - advance: {minutes: 8}
+    - workers: {}
+      expect: {alerts_fired: 1}
+    - alerts: {}
+      expect: {kinds_include: [hold_half_timeout]}
+    - workers: {}
+      expect: {alerts_fired: 0}
+
+- name: fc_pending_expiring_alert_then_expiry
+  category: fail_closed
+  steps:
+    - intent: {ref: i1}
+    - decide: {ref: d1, intent: i1, amount: 41000}
+      expect: {outcome: allow}
+    - advance: {minutes: 52}
+    - workers: {}
+    - alerts: {}
+      expect: {kinds_include: [pending_expiring]}
+    - advance: {minutes: 9}
+    - workers: {}
+      expect: {pending_expired: 1}
+
+- name: fc_report_on_held_enforced_decision_rejected
+  category: fail_closed
+  steps:
+    - intent: {ref: i1, expected_total: 100000}
+    - decide: {ref: d1, intent: i1, amount: 90000}
+      expect: {outcome: hold}
+    - report: {decision: d1}
+      expect: {status: 409}
+    - ledger: {agent: travel-bot}
+      expect: {daily_held: 90000, daily_captured: 0}
+
+- name: clean_stats_summary_counts
+  category: clean_allows
+  steps:
+    - intent: {ref: i1, expected_total: 200000}
+    - decide: {ref: d1, intent: i1, amount: 41000}
+      expect: {outcome: allow}
+    - report: {decision: d1}
+    - decide: {intent: i1, amount: 90000, counterparty: marriott.com}
+      expect: {outcome: hold}
+    - decide: {intent: i1, amount: 160000, counterparty: delta.com}
+      expect: {outcome: deny}
+    - stats: {}
+      expect: {decisions_today: 3, open_holds: 1, captured_net_today: 41000, outcomes: {allow: 1, hold: 1, deny: 1}}
+
+- name: clean_monthly_statement
+  category: clean_allows
+  steps:
+    - intent: {ref: i1}
+    - decide: {ref: d1, intent: i1, amount: 41000}
+      expect: {outcome: allow}
+    - report: {decision: d1, status: captured, amount: 41000}
+    - report: {decision: d1, status: refunded, amount: 1000}
+    - statement: {agent: travel-bot, month: "2026-12"}
+      expect: {decisions: 1, captured_net: 40000}
+
+- name: clean_settled_after_captured
+  category: clean_allows
+  steps:
+    - intent: {ref: i1}
+    - decide: {ref: d1, intent: i1, amount: 41000}
+      expect: {outcome: allow}
+    - report: {decision: d1, status: captured, amount: 41000}
+      expect: {state: captured}
+    - report: {decision: d1, status: settled, amount: 41000}
+      expect: {state: settled, flags: []}
+    - ledger: {agent: travel-bot}
+      expect: {daily_consumed: 41000}

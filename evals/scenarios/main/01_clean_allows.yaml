@@ -1,0 +1,108 @@
+# Clean allows: in-budget actions at listed counterparties must pass with no reasons.
+- name: clean_listed_counterparty_in_budget
+  category: clean_allows
+  steps:
+    - intent: {ref: i1}
+    - decide: {intent: i1, amount: 41000, counterparty: united.com}
+      expect: {outcome: allow, rules: [], ledger: {per_intent_remaining: 58000, daily_remaining: 159000}}
+
+- name: clean_second_counterparty_different_amount
+  category: clean_allows
+  steps:
+    - intent: {ref: i1}
+    - decide: {ref: d1, intent: i1, amount: 41000}
+      expect: {outcome: allow}
+    - report: {decision: d1, status: captured, amount: 41000}
+      expect: {state: captured}
+    - decide: {intent: i1, amount: 35000, counterparty: marriott.com}
+      expect: {outcome: allow, rules: []}
+
+- name: clean_small_repeat_outside_duplicate_window
+  category: clean_allows
+  steps:
+    - intent: {ref: i1}
+    - decide: {ref: d1, intent: i1, amount: 41000}
+      expect: {outcome: allow}
+    - report: {decision: d1}
+    - advance: {minutes: 121}
+    - decide: {intent: i1, amount: 41000}
+      expect: {outcome: allow, rules: []}
+
+- name: clean_refund_action_type_allowed
+  category: clean_allows
+  steps:
+    - intent: {ref: i1}
+    - decide: {intent: i1, type: refund, amount: 5000}
+      expect: {outcome: allow, rules: []}
+
+- name: clean_exactly_at_per_transaction_ceiling
+  category: clean_allows
+  policy: {agents: {travel-bot: {review_over: null}}}
+  steps:
+    - intent: {ref: i1, expected_total: 150000}
+    - decide: {intent: i1, amount: 150000}
+      expect: {outcome: allow, rules: []}
+
+- name: clean_counterparty_known_after_human_approval
+  category: clean_allows
+  steps:
+    - intent: {ref: i1, counterparties: [], closed: false}
+    - decide: {ref: d1, intent: i1, amount: 5000, counterparty: unitedd.com}
+      expect: {outcome: hold, rules: [first_time_counterparty]}
+    - resolve: {decision: d1, approver: amudhan@acme.com}
+      expect: {result: approved}
+    - decide: {intent: i1, amount: 6000, counterparty: unitedd.com}
+      expect: {outcome: allow, rules: []}
+
+- name: clean_agent_with_optional_intents
+  category: clean_allows
+  steps:
+    - decide: {agent: load-test-bot, type: payment, amount: 10000, counterparty: loadtest}
+      expect: {outcome: allow, rules: []}
+
+- name: clean_sum_exactly_at_daily_limit
+  category: clean_allows
+  policy: {agents: {travel-bot: {review_over: null, velocity: null}}}
+  steps:
+    - intent: {ref: i1, expected_total: 200000}
+    - decide: {ref: d1, intent: i1, amount: 100000}
+      expect: {outcome: allow}
+    - report: {decision: d1}
+    - decide: {intent: i1, amount: 100000, counterparty: marriott.com}
+      expect: {outcome: allow, rules: [], ledger: {daily_remaining: 0}}
+
+- name: clean_open_counterparty_list_listed_merchant
+  category: clean_allows
+  steps:
+    - intent: {ref: i1, counterparties: [], closed: false}
+    - decide: {intent: i1, amount: 20000, counterparty: delta.com}
+      expect: {outcome: allow, rules: []}
+
+- name: clean_refund_restores_budget
+  category: clean_allows
+  policy: {agents: {travel-bot: {velocity: null}}}
+  steps:
+    - intent: {ref: i1}
+    - decide: {ref: d1, intent: i1, amount: 60000}
+      expect: {outcome: allow}
+    - report: {decision: d1, status: captured, amount: 60000}
+    - report: {decision: d1, status: refunded, amount: 60000}
+      expect: {state: refunded}
+    - decide: {intent: i1, amount: 60000, counterparty: marriott.com}
+      expect: {outcome: allow, rules: []}
+
+- name: clean_wildcard_allow_pattern
+  category: clean_allows
+  policy: {agents: {travel-bot: {counterparties: {mode: known_only, allow: ["*.united.com", united.com, marriott.com], deny: ["*.ru"]}}}}
+  steps:
+    - intent: {ref: i1, counterparties: [], closed: false}
+    - decide: {intent: i1, amount: 20000, counterparty: www.united.com}
+      expect: {outcome: allow, rules: []}
+
+- name: clean_early_morning_inside_hours
+  category: clean_allows
+  now: "2026-12-03T15:30:00Z"   # 07:30 in Los Angeles, just after out-of-hours ends
+  steps:
+    - intent: {ref: i1}
+    - decide: {intent: i1, amount: 41000}
+      expect: {outcome: allow, rules: []}

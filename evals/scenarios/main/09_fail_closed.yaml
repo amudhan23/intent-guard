@@ -1,0 +1,81 @@
+# Fail-closed and errors: every failure path denies and leaves evidence.
+- name: fc_invalid_policy_rejected_and_old_version_stays_active
+  category: fail_closed
+  steps:
+    - publish: {version: 2, policy: {approvers: []}}
+      expect: {status: 422}
+    - intent: {ref: i1}
+    - decide: {intent: i1, amount: 41000}
+      expect: {outcome: allow, policy_version: 1}
+
+- name: fc_store_down_denies_journals_and_backfills
+  category: fail_closed
+  steps:
+    - intent: {ref: i1}
+    - break_store: {}
+    - decide: {intent: i1, amount: 41000, key: during-outage}
+      expect: {outcome: deny, rules: [fail_closed], receipt_id: null}
+    - fix_store: {}
+    - workers: {}
+      expect: {journal_backfilled: 1}
+    - export: {}
+      expect: {last: {kind: fail_closed}}
+    - ledger: {agent: travel-bot}
+      expect: {daily_consumed: 0}
+    - decide: {intent: i1, amount: 41000, key: during-outage}
+      expect: {outcome: allow, idempotent_replay: false}
+
+- name: fc_unknown_agent_fails_closed_with_receipt
+  category: fail_closed
+  steps:
+    - decide: {agent: ghost-bot, intent: null, amount: 1000}
+      expect: {outcome: deny, rules: [fail_closed]}
+    - export: {}
+      expect: {last: {kind: decision, outcome: deny}}
+
+- name: fc_frozen_agent_then_unfrozen
+  category: fail_closed
+  steps:
+    - intent: {ref: i1}
+    - freeze: {agent: travel-bot}
+    - decide: {intent: i1, amount: 41000}
+      expect: {outcome: deny, rules: [frozen]}
+    - freeze: {agent: travel-bot, frozen: false}
+    - decide: {intent: i1, amount: 41000}
+      expect: {outcome: allow, rules: []}
+    - export: {}
+      expect: {kinds: [exception, decision, exception, decision]}
+
+- name: fc_malformed_action_rejected_by_schema
+  category: fail_closed
+  steps:
+    - intent: {ref: i1}
+    - decide: {intent: i1, amount: -1}
+      expect: {status: 422}
+    - decide: {intent: i1, amount: 41000, type: wire}
+      expect: {status: 422}
+    - ledger: {agent: travel-bot}
+      expect: {daily_consumed: 0}
+
+- name: fc_report_on_denied_decision_rejected
+  category: fail_closed
+  steps:
+    - intent: {ref: i1, expected_total: 200000}
+    - decide: {ref: d1, intent: i1, amount: 160000}
+      expect: {outcome: deny}
+    - report: {decision: d1}
+      expect: {status: 409}
+
+- name: fc_verify_passes_then_fails_after_tamper
+  category: fail_closed
+  steps:
+    - intent: {ref: i1}
+    - decide: {ref: d1, intent: i1, amount: 41000}
+      expect: {outcome: allow}
+    - report: {decision: d1}
+    - verify: {}
+      expect: {ok: true, receipts: 2}
+    - verify: {tamper: amount}
+      expect: {ok: false}
+    - verify: {tamper: drop_last}
+      expect: {ok: false}

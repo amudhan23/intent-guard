@@ -1,0 +1,97 @@
+# Approvals: tiers, pairs, expiry, forged or unlisted identities, self-approval, exceptions.
+- name: apr_single_approver_resolves_hold
+  category: approvals
+  steps:
+    - intent: {ref: i1, expected_total: 100000}
+    - decide: {ref: d1, intent: i1, amount: 90000}
+      expect: {outcome: hold, rules: [review_over], approval: {approvals_required: 1, tier: review}}
+    - resolve: {decision: d1, approver: amudhan@acme.com}
+      expect: {result: approved, state: pending}
+    - report: {decision: d1}
+      expect: {state: captured}
+
+- name: apr_two_approvers_required_over_threshold
+  category: approvals
+  policy: {agents: {travel-bot: {per_transaction: 1000000, max_intent_total: 2000000,
+                                 budgets: {daily: 2000000, weekly: 6000000}}}}
+  steps:
+    - intent: {ref: i1, expected_total: 800000}
+    - decide: {ref: d1, intent: i1, amount: 600000}
+      expect: {outcome: hold, approval: {approvals_required: 2, tier: two_approvers}}
+    - resolve: {decision: d1, approver: amudhan@acme.com}
+      expect: {result: recorded, outcome: hold}
+    - resolve: {decision: d1, approver: cfo@acme.com}
+      expect: {result: approved, state: pending}
+
+- name: apr_approval_after_expiry_rejected
+  category: approvals
+  steps:
+    - intent: {ref: i1, expected_total: 100000}
+    - decide: {ref: d1, intent: i1, amount: 90000}
+      expect: {outcome: hold}
+    - advance: {minutes: 16}
+    - workers: {}
+      expect: {holds_expired: 1}
+    - resolve: {decision: d1, approver: amudhan@acme.com}
+      expect: {status: 403}
+    - get: {decision: d1}
+      expect: {outcome: deny, state: denied}
+
+- name: apr_unlisted_identity_rejected
+  category: approvals
+  steps:
+    - intent: {ref: i1, expected_total: 100000}
+    - decide: {ref: d1, intent: i1, amount: 90000}
+      expect: {outcome: hold}
+    - resolve: {decision: d1, approver: stranger@acme.com}
+      expect: {status: 403}
+    - get: {decision: d1}
+      expect: {outcome: hold, state: held}
+
+- name: apr_self_approval_banned
+  category: approvals
+  policy: {approvers: [{id: amudhan@acme.com, channels: ["slack:U0123"], max_amount: 500000, owner_of: [travel-bot]},
+                       {id: cfo@acme.com, channels: ["slack:U0456"], max_amount: null}]}
+  steps:
+    - intent: {ref: i1, expected_total: 100000}
+    - decide: {ref: d1, intent: i1, amount: 90000}
+      expect: {outcome: hold, approval: {eligible: [cfo@acme.com]}}
+    - resolve: {decision: d1, approver: amudhan@acme.com}
+      expect: {status: 403}
+    - resolve: {decision: d1, approver: cfo@acme.com}
+      expect: {result: approved}
+
+- name: apr_deny_releases_reservation
+  category: approvals
+  steps:
+    - intent: {ref: i1, expected_total: 100000}
+    - decide: {ref: d1, intent: i1, amount: 90000}
+      expect: {outcome: hold}
+    - resolve: {decision: d1, approver: amudhan@acme.com, resolution: deny}
+      expect: {result: denied, state: denied}
+    - ledger: {agent: travel-bot}
+      expect: {daily_consumed: 0, daily_held: 0}
+
+- name: apr_approve_with_new_limit_is_a_recorded_exception
+  category: approvals
+  steps:
+    - intent: {ref: i1, expected_total: 100000}
+    - decide: {ref: d1, intent: i1, amount: 90000}
+      expect: {outcome: hold}
+    - resolve: {decision: d1, approver: cfo@acme.com, new_limit: 95000}
+      expect: {result: approved}
+    - export: {}
+      expect: {last: {kind: resolution, exception: {per_transaction: 95000}, approver_id: cfo@acme.com}}
+
+- name: apr_hold_expires_to_allow_under_ceiling
+  category: approvals
+  policy: {defaults: {expire_to: allow, expire_to_allow_under: 100000}}
+  steps:
+    - intent: {ref: i1, expected_total: 100000}
+    - decide: {ref: d1, intent: i1, amount: 90000}
+      expect: {outcome: hold}
+    - advance: {minutes: 16}
+    - workers: {}
+      expect: {holds_expired: 1}
+    - get: {decision: d1}
+      expect: {outcome: allow, state: pending}

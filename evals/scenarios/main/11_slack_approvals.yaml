@@ -1,0 +1,110 @@
+# Approvals through the Slack inbox (Phase 2), against a recorded fake Slack Web API.
+- name: slack_hold_is_posted_and_approve_button_resolves
+  category: approvals
+  slack: true
+  steps:
+    - intent: {ref: i1, expected_total: 100000}
+    - decide: {ref: d1, intent: i1, amount: 90000}
+      expect: {outcome: hold}
+    - slack_calls: {}
+      expect: {hold_posts: 1}
+    - slack_action: {decision: d1, action: approve, user: U0123}
+      expect: {status: 200, result: approved}
+    - get: {decision: d1}
+      expect: {outcome: allow, state: pending}
+    - slack_calls: {}
+      expect: {last_update_contains: "Approved:"}
+
+- name: slack_deny_button_releases_reservation
+  category: approvals
+  slack: true
+  steps:
+    - intent: {ref: i1, expected_total: 100000}
+    - decide: {ref: d1, intent: i1, amount: 90000}
+      expect: {outcome: hold}
+    - slack_action: {decision: d1, action: deny, user: U0456}
+      expect: {status: 200, result: denied}
+    - ledger: {agent: travel-bot}
+      expect: {daily_consumed: 0}
+    - slack_calls: {}
+      expect: {last_update_contains: "Denied:"}
+
+- name: slack_unlisted_user_is_rejected_and_recorded
+  category: approvals
+  slack: true
+  steps:
+    - intent: {ref: i1, expected_total: 100000}
+    - decide: {ref: d1, intent: i1, amount: 90000}
+      expect: {outcome: hold}
+    - slack_action: {decision: d1, action: approve, user: U9999}
+      expect: {status: 200, result: rejected_resolution}
+    - get: {decision: d1}
+      expect: {state: held}
+    - slack_calls: {}
+      expect: {ephemerals: 1}
+    - export: {}
+      expect: {last: {kind: resolution, result: rejected_resolution, approver_id: "slack:U9999"}}
+
+- name: slack_bad_signature_is_refused
+  category: approvals
+  slack: true
+  steps:
+    - intent: {ref: i1, expected_total: 100000}
+    - decide: {ref: d1, intent: i1, amount: 90000}
+      expect: {outcome: hold}
+    - slack_action: {decision: d1, action: approve, user: U0123, bad_signature: true}
+      expect: {status: 401}
+    - get: {decision: d1}
+      expect: {state: held}
+
+- name: slack_approve_with_new_limit_modal
+  category: approvals
+  slack: true
+  steps:
+    - intent: {ref: i1, expected_total: 100000}
+    - decide: {ref: d1, intent: i1, amount: 90000}
+      expect: {outcome: hold}
+    - slack_action: {decision: d1, action: approve_limit, user: U0456}
+      expect: {status: 200}
+    - slack_calls: {}
+      expect: {views: 1}
+    - slack_submit: {decision: d1, user: U0456, limit: "95000"}
+      expect: {status: 200, response_action: clear}
+    - get: {decision: d1}
+      expect: {outcome: allow}
+    - export: {}
+      expect: {last: {kind: resolution, exception: {per_transaction: 95000}, channel: "slack:U0456"}}
+
+- name: slack_two_approvers_through_buttons
+  category: approvals
+  slack: true
+  policy: {agents: {travel-bot: {per_transaction: 1000000, max_intent_total: 2000000, budgets: {daily: 2000000, weekly: 6000000}}}}
+  steps:
+    - intent: {ref: i1, expected_total: 800000}
+    - decide: {ref: d1, intent: i1, amount: 600000}
+      expect: {outcome: hold, approval: {approvals_required: 2}}
+    - slack_action: {decision: d1, action: approve, user: U0123}
+      expect: {result: recorded}
+    - slack_calls: {}
+      expect: {last_update_contains: "1 of 2 approvals so far"}
+    - slack_action: {decision: d1, action: approve, user: U0123}
+      expect: {result: rejected_resolution}
+    - slack_action: {decision: d1, action: approve, user: U0456}
+      expect: {result: approved}
+    - get: {decision: d1}
+      expect: {outcome: allow}
+
+- name: slack_expiry_updates_the_message
+  category: approvals
+  slack: true
+  steps:
+    - intent: {ref: i1, expected_total: 100000}
+    - decide: {ref: d1, intent: i1, amount: 90000}
+      expect: {outcome: hold}
+    - advance: {minutes: 16}
+    - workers: {}
+      expect: {holds_expired: 1}
+    - slack_calls: {}
+      expect: {last_update_contains: "Expired (denied):"}
+    - slack_action: {decision: d1, action: approve, user: U0123}
+      expect: {result: rejected_resolution}

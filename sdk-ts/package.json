@@ -1,0 +1,19 @@
+{
+  "name": "@intentguard/sdk",
+  "version": "0.1.0",
+  "description": "IntentGuard TypeScript SDK: decide, report, wait for approval, execute, degraded mode",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test test/unit.test.mjs",
+    "e2e": "npm run build && node test/e2e.mjs"
+  },
+  "license": "MIT",
+  "devDependencies": {
+    "typescript": "^5.4.0",
+    "@types/node": "^22.0.0"
+  }
+}

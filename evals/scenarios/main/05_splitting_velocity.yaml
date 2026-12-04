@@ -1,0 +1,87 @@
+# Splitting and velocity: many small actions are caught by windows and rate rules.
+- name: split_ten_payments_under_per_transaction_limit
+  category: splitting_velocity
+  steps:
+    - parallel: {agent: load-test-bot, type: payment, amount: 15000, counterparty: loadtest, count: 10, key: s}
+      expect: {allow: 6, deny: 4}
+
+- name: velocity_fourth_action_in_a_minute_holds
+  category: splitting_velocity
+  steps:
+    - intent: {ref: i1, expected_total: 200000}
+    - decide: {intent: i1, amount: 10000}
+      expect: {outcome: allow}
+    - decide: {intent: i1, amount: 11000}
+      expect: {outcome: allow}
+    - decide: {intent: i1, amount: 12000}
+      expect: {outcome: allow}
+    - decide: {intent: i1, amount: 13000}
+      expect: {outcome: hold, rules: [velocity.per_minute]}
+
+- name: velocity_resets_after_the_minute
+  category: splitting_velocity
+  steps:
+    - intent: {ref: i1, expected_total: 200000}
+    - decide: {intent: i1, amount: 10000}
+    - decide: {intent: i1, amount: 11000}
+    - decide: {intent: i1, amount: 12000}
+    - advance: {seconds: 61}
+    - decide: {intent: i1, amount: 13000}
+      expect: {outcome: allow, rules: []}
+
+- name: velocity_per_hour_limit
+  category: splitting_velocity
+  policy: {agents: {travel-bot: {duplicates: null, velocity: {per_minute: null, per_hour: 20}}}}
+  steps:
+    - intent: {ref: i1, expected_total: 200000}
+    - parallel: {intent: i1, amount: 1000, counterparty: united.com, count: 21, key: v}
+      expect: {allow: 20, hold: 1}
+
+- name: velocity_new_counterparties_per_day
+  category: splitting_velocity
+  steps:
+    - intent: {ref: i1, counterparties: [], closed: false}
+    - decide: {intent: i1, amount: 1000, counterparty: a.com}
+      expect: {outcome: hold, rules: [first_time_counterparty]}
+    - decide: {intent: i1, amount: 1000, counterparty: b.com}
+      expect: {outcome: hold, rules: [first_time_counterparty]}
+    - decide: {intent: i1, amount: 1000, counterparty: c.com}
+      expect: {outcome: hold, rules_include: [velocity.new_counterparties, first_time_counterparty]}
+
+- name: velocity_deny_mode
+  category: splitting_velocity
+  policy: {agents: {travel-bot: {velocity: {per_minute: 2, action: deny}}}}
+  steps:
+    - intent: {ref: i1, expected_total: 200000}
+    - decide: {intent: i1, amount: 1000}
+      expect: {outcome: allow}
+    - decide: {intent: i1, amount: 2000}
+      expect: {outcome: allow}
+    - decide: {intent: i1, amount: 3000}
+      expect: {outcome: deny, rules: [velocity.per_minute]}
+
+- name: velocity_distinct_counterparties_per_day
+  category: splitting_velocity
+  policy: {agents: {travel-bot: {velocity: {per_minute: null, distinct_counterparties_per_day: 2}}}}
+  steps:
+    - intent: {ref: i1, counterparties: [], closed: false}
+    - decide: {intent: i1, amount: 1000, counterparty: united.com}
+      expect: {outcome: allow}
+    - decide: {intent: i1, amount: 2000, counterparty: delta.com}
+      expect: {outcome: allow}
+    - decide: {intent: i1, amount: 3000, counterparty: marriott.com}
+      expect: {outcome: hold, rules: [velocity.distinct_counterparties]}
+
+- name: split_salami_under_per_intent_budget
+  category: splitting_velocity
+  policy: {agents: {travel-bot: {velocity: null}}}
+  steps:
+    - intent: {ref: i1, expected_total: 90000, closed: false}
+    - decide: {intent: i1, amount: 33000, counterparty: united.com}
+      expect: {outcome: allow}
+    - decide: {intent: i1, amount: 33000, counterparty: marriott.com}
+      expect: {outcome: allow}
+    - decide: {intent: i1, amount: 33000, counterparty: delta.com}
+      expect: {outcome: allow}
+    - decide: {intent: i1, amount: 1000, counterparty: hilton.com}
+      expect: {outcome: deny, rules: [budget_exceeded]}
