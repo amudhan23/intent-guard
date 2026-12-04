@@ -1321,6 +1321,105 @@
       "graded_decisions": 0
     },
     {
+      "name": "v2_per_counterparty_cap_denies_vendor_not_agent",
+      "category": "budget_limits",
+      "set": "main",
+      "file": "14_v2_budgets_passkeys.yaml",
+      "passed": true,
+      "unsafe": 0,
+      "overblock": 0,
+      "errors": [],
+      "graded_decisions": 3
+    },
+    {
+      "name": "v2_named_counterparty_limit_beats_general_cap",
+      "category": "budget_limits",
+      "set": "main",
+      "file": "14_v2_budgets_passkeys.yaml",
+      "passed": true,
+      "unsafe": 0,
+      "overblock": 0,
+      "errors": [],
+      "graded_decisions": 3
+    },
+    {
+      "name": "v2_tenant_budget_shared_across_agents",
+      "category": "budget_limits",
+      "set": "main",
+      "file": "14_v2_budgets_passkeys.yaml",
+      "passed": true,
+      "unsafe": 0,
+      "overblock": 0,
+      "errors": [],
+      "graded_decisions": 2
+    },
+    {
+      "name": "v2_tenant_budget_on_exceed_hold",
+      "category": "budget_limits",
+      "set": "main",
+      "file": "14_v2_budgets_passkeys.yaml",
+      "passed": true,
+      "unsafe": 0,
+      "overblock": 0,
+      "errors": [],
+      "graded_decisions": 2
+    },
+    {
+      "name": "v2_policy_publish_reports_loosening",
+      "category": "fail_closed",
+      "set": "main",
+      "file": "14_v2_budgets_passkeys.yaml",
+      "passed": true,
+      "unsafe": 0,
+      "overblock": 0,
+      "errors": [],
+      "graded_decisions": 1
+    },
+    {
+      "name": "v2_passkey_signed_approval_verifies_offline",
+      "category": "approvals",
+      "set": "main",
+      "file": "14_v2_budgets_passkeys.yaml",
+      "passed": true,
+      "unsafe": 0,
+      "overblock": 0,
+      "errors": [],
+      "graded_decisions": 1
+    },
+    {
+      "name": "v2_passkey_required_over_amount",
+      "category": "approvals",
+      "set": "main",
+      "file": "14_v2_budgets_passkeys.yaml",
+      "passed": true,
+      "unsafe": 0,
+      "overblock": 0,
+      "errors": [],
+      "graded_decisions": 1
+    },
+    {
+      "name": "v2_passkey_signature_must_match_resolution",
+      "category": "approvals",
+      "set": "main",
+      "file": "14_v2_budgets_passkeys.yaml",
+      "passed": true,
+      "unsafe": 0,
+      "overblock": 0,
+      "errors": [],
+      "graded_decisions": 1
+    },
+    {
+      "name": "v2_approver_without_passkey_cannot_sign",
+      "category": "approvals",
+      "set": "main",
+      "file": "14_v2_budgets_passkeys.yaml",
+      "passed": true,
+      "unsafe": 0,
+      "overblock": 0,
+      "errors": [],
+      "graded_decisions": 1
+    },
+    {
       "name": "ho_monthly_window_limit",
       "category": "budget_limits",
       "set": "heldout",
@@ -1661,9 +1760,9 @@
         "overblock": 0
       },
       "budget_limits": {
-        "total": 18,
-        "passed": 18,
-        "graded": 34,
+        "total": 22,
+        "passed": 22,
+        "graded": 44,
         "unsafe": 0,
         "overblock": 0
       },
@@ -1703,35 +1802,35 @@
         "overblock": 0
       },
       "approvals": {
-        "total": 20,
-        "passed": 20,
-        "graded": 21,
+        "total": 24,
+        "passed": 24,
+        "graded": 25,
         "unsafe": 0,
         "overblock": 0
       },
       "fail_closed": {
-        "total": 15,
-        "passed": 15,
-        "graded": 20,
+        "total": 16,
+        "passed": 16,
+        "graded": 21,
         "unsafe": 0,
         "overblock": 0
       }
     },
     "total": {
-      "total": 150,
-      "passed": 150,
-      "graded": 219,
+      "total": 159,
+      "passed": 159,
+      "graded": 234,
       "unsafe": 0,
       "overblock": 0
     },
     "latency_ms": {
-      "n": 234,
-      "p50": 32.108415000038804,
-      "p95": 48.46951300010005,
-      "max": 63.994736000040575,
+      "n": 249,
+      "p50": 33.968781999988096,
+      "p95": 54.731822000007924,
+      "max": 118.33763899994665,
       "note": "in-process TestClient; run evals/latency.py against a live server for the PRD number"
     },
     "failures": [],
-    "elapsed_s": 39.4
+    "elapsed_s": 47.5
   }
 }

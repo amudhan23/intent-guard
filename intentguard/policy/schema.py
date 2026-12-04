@@ -75,6 +75,7 @@ class Approver(Strict):
     channels: list[str] = []
     max_amount: Optional[int] = Field(default=None, ge=0)  # None = unlimited
     owner_of: list[str] = []  # agents whose holds this approver may not resolve (FR-28)
+    passkey_required: bool = False  # v2: this approver's resolutions must carry a passkey signature
 
 
 class OutOfHours(Strict):
@@ -94,10 +95,19 @@ class OutOfHours(Strict):
 class Rules(Strict):
     two_approvers_over: Optional[int] = Field(default=None, ge=0)
     out_of_hours: Optional[OutOfHours] = None
+    passkey_required_over: Optional[int] = Field(default=None, ge=0)  # v2: amounts above this need a passkey-signed resolution
 
 
 class PerIntent(Strict):
     tolerance_pct: int = Field(default=0, ge=0)
+
+
+class Windows(Strict):
+    """Calendar-window limits (minor units) used for counterparty caps and tenant budgets."""
+
+    daily: Optional[int] = Field(default=None, ge=0)
+    weekly: Optional[int] = Field(default=None, ge=0)
+    monthly: Optional[int] = Field(default=None, ge=0)
 
 
 class Budgets(Strict):
@@ -105,6 +115,19 @@ class Budgets(Strict):
     weekly: Optional[int] = Field(default=None, ge=0)
     monthly: Optional[int] = Field(default=None, ge=0)
     per_intent: Optional[PerIntent] = None
+    on_exceed: Literal["deny", "hold"] = "deny"
+    # v2: caps per counterparty. `per_counterparty` applies to every counterparty of the agent;
+    # `counterparty_limits` names specific ones (glob patterns allowed; the most specific match wins).
+    per_counterparty: Optional[Windows] = None
+    counterparty_limits: dict[str, Windows] = {}
+
+
+class TenantBudgets(Strict):
+    """v2: a ceiling across every agent of the tenant. Needs one time zone for all agents."""
+
+    daily: Optional[int] = Field(default=None, ge=0)
+    weekly: Optional[int] = Field(default=None, ge=0)
+    monthly: Optional[int] = Field(default=None, ge=0)
     on_exceed: Literal["deny", "hold"] = "deny"
 
 
@@ -188,12 +211,17 @@ class Policy(Strict):
     defaults: Defaults = Defaults()
     approvers: list[Approver] = []
     rules: Rules = Rules()
+    tenant_budgets: Optional[TenantBudgets] = None
     agents: dict[str, AgentPolicy]
 
     @model_validator(mode="after")
     def _validate(self):
         if not self.agents:
             raise PolicyValidationError("policy defines no agents")
+        if self.tenant_budgets is not None:
+            zones = {ap.timezone or self.defaults.timezone for ap in self.agents.values()}
+            if len(zones) > 1:
+                raise PolicyValidationError(f"tenant_budgets need one time zone for every agent; found {sorted(zones)}")
         ids = [a.id for a in self.approvers]
         if len(ids) != len(set(ids)):
             raise PolicyValidationError("duplicate approver ids")

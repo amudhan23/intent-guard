@@ -9,23 +9,26 @@ from the PRD v2: Phases 1–3 as section 9 defines them.
 | 2 — humans and ops | Slack inbox (Block Kit holds, Approve / Deny / Approve-with-limit, signing-secret verification, approver mapping from the policy's `slack:U…` channels, message updates on resolve and expiry), API resolution with approver tokens, one-time exceptions, freeze, webhooks, alerts (budget 80/100%, hold half-timeout, pending expiring, deny spike, policy published, freeze set), ledger CLI and CSV export |
 | 3 — proof and partners | Risk scorer (advisory only, redacted input, timeout, per-action cache, off by default, Anthropic API or a self-hosted endpoint), stats API + dashboard v0, Stripe Issuing test-mode adapter in the SDK, TypeScript SDK, 150-scenario eval suite |
 
-Not built, as the v2 PRD cuts them from v1: proxy mode (req-guard), the EVM testnet adapter,
-on-chain anchoring, the web inbox, the policy editor, per-tenant and per-counterparty budgets.
-See `DECISIONS.md` for every assumption made.
+| v2 (this branch) | Per-counterparty caps and named vendor limits, tenant-wide budgets, policy diff on publish with loosening detection, passkey-signed approvals (WebAuthn) verified offline by `verify`, and a web inbox at `/inbox` |
+
+Still not built, by choice (see the analysis in DECISIONS.md, entries 33–34): trading semantics
+(exposure, drawdown, sells), proxy mode (req-guard), the EVM adapter, on-chain anchoring, the
+policy editor. See `DECISIONS.md` for every assumption made.
 
 ## Numbers (this build, 2026-12-04)
 
 | Metric | Result | PRD target |
 | --- | --- | --- |
-| Eval scenarios, main set | 120 / 120 pass, 179 graded decisions | — |
+| Eval scenarios, main set | 129 / 129 pass, 194 graded decisions | — |
 | Eval scenarios, held-out placeholder set | 30 / 30 pass, 40 graded decisions (write your own; see `evals/scenarios/heldout/README.md`) | — |
-| Unsafe approvals (should deny/hold, got allow) | 0 of 219 | 0 main; ≤ 1 of 30 held-out |
-| Over-blocking (should allow, got deny/hold) | 0 of 219 | < 2% |
+| Unsafe approvals (should deny/hold, got allow) | 0 of 234 | 0 main; ≤ 1 of 30 held-out |
+| Over-blocking (should allow, got deny/hold) | 0 of 234 | < 2% |
 | Decide latency, SDK → local uvicorn → local Postgres, 1,000 decisions, deterministic path | p50 35 ms, p95 57 ms, p99 93 ms | p95 < 150 ms |
 | With the scorer | adds the scorer's own latency, bounded by `timeout_ms` (800 ms default) | p95 < 1.5 s |
 | Concurrency: 100 parallel decisions against one $1,000 budget | exactly 10 allows, $1,000 reserved | never more than $1,000 |
 | Receipts | every decision, resolution, settlement, exception and fail-closed event has one; `verify` passes on a fresh export and fails after a one-byte change, a dropped receipt, a renumbered receipt, or a swapped signature | same |
-| Tests | 79 Python tests pass; 5 TypeScript unit tests pass; TS e2e passes against a live server | the 65 prototype tests are not in this tree; port them next to `tests/` |
+| Tests | 91 Python tests pass; 5 TypeScript unit tests pass; TS e2e passes against a live server | the 65 prototype tests live in `prototype/` |
+| Passkey approvals | registered and used in real Chromium (virtual authenticator); the browser-made assertion verifies offline | — |
 
 Reproduce: `python -m evals.harness --set all`, `python -m evals.latency --publish`, `pytest`, `cd sdk-ts && npm test`.
 
@@ -94,6 +97,54 @@ Environment: `IG_DATABASE_URL`, `IG_BOOTSTRAP_TOKEN` (may create tenants; compos
 `IG_CHAIN_HEAD_INTERVAL`, `IG_SLACK_SIGNING_SECRET` (the Slack app's signing secret),
 `IG_SCORER_API_KEY` / `IG_SCORER_MODEL` / `IG_SCORER_BASE_URL` (risk scorer backend; unset =
 no scorer), and `IG_FAKE_NOW` (development only: pins the clock).
+
+## v2: counterparty and tenant budgets
+
+```yaml
+tenant_budgets: { daily: 1500000, on_exceed: deny }      # across every agent; needs one time zone for all agents
+agents:
+  ads-bot:
+    budgets:
+      daily: 500000
+      per_counterparty: { daily: 200000 }                  # every vendor
+      counterparty_limits:
+        meta.com: { daily: 300000 }                        # a named vendor beats the general cap
+        "*.google.com": { weekly: 400000 }                 # globs allowed; exact names beat globs
+```
+
+Windows are `counterparty.daily|weekly|monthly` and `tenant.daily|weekly|monthly` in reasons and
+in the `ledger` block of a decision. A tenant budget takes the tenant row lock before evaluation,
+so decisions across the tenant's agents serialize while it is configured.
+
+## v2: policy diff on publish
+
+`POST /v1/policies/{v}/publish` returns `changes` and `change_summary` against the previously
+published version; `GET /v1/policies/{v}/diff?against=active|previous|<n>` returns the same
+for any pair; `intentguard policy-diff 2` prints it. The summary flags **loosening** (a raised
+or removed limit, a widened allow list, a shortened deny list, `on_exceed` moved to hold, the
+scorer turned off) and the `policy_published` alert carries it, so a reviewer sees "3 changes
+from v1; loosens agents.travel-bot.per_transaction" in Slack.
+
+## v2: passkey-signed approvals and the web inbox
+
+Open `/inbox` with an `approve`-scoped key, click **Register passkey** once (WebAuthn: Touch ID,
+Windows Hello, a security key), then approve or deny holds. Each resolution is signed by the
+approver's authenticator over the resolution's content:
+
+```
+challenge = base64url(sha256(canonical({type: "intentguard.resolution/1", tenant, approval_id,
+                                        decision_id, approver_id, resolution, exception, nonce})))
+```
+
+The resolution receipt records the assertion (`approver_signature`), and `intentguard verify`
+recomputes the challenge and checks the signature against the approver's public key, so an
+auditor can confirm *who* approved without trusting IntentGuard's server key. Policy can demand
+it: `approvers[].passkey_required: true` or `rules.passkey_required_over: <amount>`.
+
+Trust model: the export carries the registered keys (`approver_keys`); to be independent of the
+vendor, keep the `passkey.registered` webhook payloads (or the fingerprints shown at
+registration) in your own records and compare. `IG_RP_ID` / `IG_ORIGINS` pin the WebAuthn
+relying party when the service sits behind a proxy.
 
 ## Slack inbox (Phase 2)
 
@@ -313,3 +364,7 @@ Slack and a scenario-driven scorer stub.
 | `GET /v1/alerts` | read | Fired alerts |
 | `GET /v1/stats/summary`, `/v1/stats/spend`, `/v1/stats/outcomes`, `/v1/stats/counterparties`, `/v1/stats/holds`, `GET /v1/receipts/search?q=` | read | Dashboard data |
 | `GET /dashboard` | none (the page asks for a key) | Dashboard v0 |
+| `GET /inbox` | none (the page asks for a key) | v2 web inbox with passkey approvals |
+| `POST /v1/passkeys/register/options`, `POST /v1/passkeys/register/verify`, `GET /v1/passkeys`, `DELETE /v1/passkeys/{id}` | approve / read / admin | Passkey registration and management |
+| `POST /v1/approvals/{id}/passkey/challenge` | approve | Challenge bound to a resolution; the assertion goes to `/resolve` as `passkey` |
+| `GET /v1/policies/{v}/diff?against=` | read | Policy diff |

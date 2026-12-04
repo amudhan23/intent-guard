@@ -49,6 +49,13 @@ class LedgerSnapshot:
     used_week: int = 0
     used_month: int = 0
     used_intent: int = 0
+    # v2: the same agent's spend at this counterparty, and the whole tenant's spend
+    used_cp_day: int = 0
+    used_cp_week: int = 0
+    used_cp_month: int = 0
+    used_tenant_day: int = 0
+    used_tenant_week: int = 0
+    used_tenant_month: int = 0
 
 
 @dataclass(frozen=True)

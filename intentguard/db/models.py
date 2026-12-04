@@ -218,6 +218,36 @@ class Alert(Base):
     delivered_slack: Mapped[bool] = mapped_column(Boolean, default=False)
 
 
+class ApproverKey(Base):
+    """v2: an approver's registered passkey (WebAuthn credential public key)."""
+
+    __tablename__ = "approver_keys"
+    __table_args__ = (UniqueConstraint("tenant_id", "credential_id"),)
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), index=True)
+    approver_id: Mapped[str] = mapped_column(String(200), index=True)
+    credential_id: Mapped[str] = mapped_column(String(400))
+    public_key_cose: Mapped[str] = mapped_column(Text)
+    alg: Mapped[int] = mapped_column(Integer, default=0)
+    sign_count: Mapped[int] = mapped_column(Integer, default=0)
+    label: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    revoked: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(TS)
+
+
+class PasskeyChallenge(Base):
+    __tablename__ = "passkey_challenges"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), index=True)
+    approver_id: Mapped[str] = mapped_column(String(200))
+    purpose: Mapped[str] = mapped_column(String(16))  # register | resolve
+    challenge: Mapped[str] = mapped_column(String(128), index=True)
+    content: Mapped[Optional[dict]] = mapped_column(JSONT, nullable=True)
+    used: Mapped[bool] = mapped_column(Boolean, default=False)
+    expires_at: Mapped[datetime] = mapped_column(TS)
+    created_at: Mapped[datetime] = mapped_column(TS)
+
+
 class KnownCounterparty(Base):
     __tablename__ = "known_counterparties"
     __table_args__ = (UniqueConstraint("tenant_id", "agent_id", "counterparty"),)

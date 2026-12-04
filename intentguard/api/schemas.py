@@ -56,6 +56,17 @@ class ResolveCreate(Strict):
     resolution: Literal["approve", "deny"]
     new_limit: Optional[int] = Field(default=None, ge=0)
     channel: str = "api"
+    passkey: Optional[dict] = None  # v2: a WebAuthn assertion from /passkey/challenge
+
+
+class PasskeyChallengeCreate(Strict):
+    resolution: Literal["approve", "deny"]
+    new_limit: Optional[int] = Field(default=None, ge=0)
+
+
+class PasskeyRegisterVerify(Strict):
+    credential: dict
+    label: Optional[str] = None
 
 
 class PolicyUpload(Strict):

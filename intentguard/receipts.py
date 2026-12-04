@@ -99,12 +99,16 @@ class VerifyResult:
     receipts_checked: int = 0
     contiguous: bool = True
     head_checked: bool = False
+    approver_signatures_checked: int = 0
+    unsigned_resolutions: int = 0
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
     def summary(self) -> str:
         lines = [f"receipts checked: {self.receipts_checked}", f"chain contiguous: {'yes' if self.contiguous else 'no'}",
-                 f"head checked: {'yes' if self.head_checked else 'no'}"]
+                 f"head checked: {'yes' if self.head_checked else 'no'}",
+                 f"approver passkey signatures checked: {self.approver_signatures_checked}"
+                 + (f" (plus {self.unsigned_resolutions} resolution(s) signed only by the server)" if self.unsigned_resolutions else "")]
         lines += [f"WARNING: {w}" for w in self.warnings]
         lines += [f"ERROR: {e}" for e in self.errors]
         lines.append("VERIFY PASS" if self.ok else "VERIFY FAIL")
@@ -156,6 +160,19 @@ def verify_export(export: dict) -> VerifyResult:
         res.receipts_checked += 1
     if not res.contiguous:
         res.warnings.append("export is filtered: links were checked only between consecutive sequence numbers")
+    # v2: approver-held signatures on resolutions. Trusted keys come from the export, or from a record the
+    # customer kept (passkey.registered webhooks); the latter is what makes this independent of the vendor.
+    trusted: dict[str, set] = {}
+    for k in (export.get("approver_keys") or []):
+        trusted.setdefault(k.get("approver_id"), set()).add(k.get("credential_id"))
+    from .passkeys import verify_approver_signature
+    for r in receipts:
+        if r.get("kind") == "resolution" and r.get("approver_signature"):
+            errs = verify_approver_signature(r["approver_signature"], r, trusted if trusted else None)
+            res.errors += [f"receipt seq {r.get('seq')}: {e}" for e in errs]
+            res.approver_signatures_checked += 1
+        elif r.get("kind") == "resolution" and r.get("passkey_signed") is False and r.get("result") in ("approved", "denied", "recorded"):
+            res.unsigned_resolutions += 1
     head = export.get("head")
     if head:
         res.errors += verify_head(head, keys)

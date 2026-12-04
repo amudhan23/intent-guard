@@ -48,6 +48,18 @@ def _dates_overlap(a: list[str], b: list[str]) -> bool:
     return a[0] <= b[1] and b[0] <= a[1]
 
 
+def _counterparty_limits(b, counterparty: str):
+    """Named counterparty limits beat the general per_counterparty cap; exact names beat globs."""
+    cp = counterparty.lower()
+    exact = next((v for k, v in b.counterparty_limits.items() if k.lower() == cp), None)
+    if exact is not None:
+        return exact
+    for k, v in b.counterparty_limits.items():
+        if fnmatch(cp, k.lower()):
+            return v
+    return b.per_counterparty
+
+
 def _per_intent_limit(ctx: EvalContext) -> int | None:
     pi = ctx.agent.policy.budgets.per_intent
     if ctx.intent is None or pi is None:
@@ -114,14 +126,25 @@ def evaluate(ctx: EvalContext) -> Evaluation:
     pil = _per_intent_limit(ctx)
     if pil is not None:
         windows.append(("per_intent", pil, ctx.ledger.used_intent))
-    for name, limit, used in windows:
+    # v2: counterparty caps (the most specific named limit wins over the general one) and tenant budgets.
+    cp_limits = _counterparty_limits(b, a.counterparty)
+    if cp_limits is not None:
+        windows += [("counterparty.daily", cp_limits.daily, ctx.ledger.used_cp_day),
+                    ("counterparty.weekly", cp_limits.weekly, ctx.ledger.used_cp_week),
+                    ("counterparty.monthly", cp_limits.monthly, ctx.ledger.used_cp_month)]
+    tb = pol.tenant_budgets
+    tenant_windows = [] if tb is None else [("tenant.daily", tb.daily, ctx.ledger.used_tenant_day),
+                                            ("tenant.weekly", tb.weekly, ctx.ledger.used_tenant_week),
+                                            ("tenant.monthly", tb.monthly, ctx.ledger.used_tenant_month)]
+    for name, limit, used in windows + tenant_windows:
         if limit is None:
             continue
         remaining = limit - used
         ev.remaining[name] = remaining  # before this action; reduced below once it is reserved
         if a.amount > remaining:
             msg = f"{name} budget: {used} used of {limit}, {remaining} remaining, action is {a.amount}"
-            if b.on_exceed == "hold":
+            on_exceed = tb.on_exceed if (name.startswith("tenant.") and tb is not None) else b.on_exceed
+            if on_exceed == "hold":
                 hold(f"budgets.{name}", msg, remaining)
             else:
                 return deny("budgets", "budget_exceeded", msg, {"window": name, "remaining": remaining})

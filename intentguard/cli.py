@@ -58,6 +58,17 @@ def cmd_export(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_policy_diff(args: argparse.Namespace) -> int:
+    c = _client(args)
+    r = c.get(f"/v1/policies/{args.version}/diff", params={"against": args.against} if args.against else None)
+    r.raise_for_status()
+    d = r.json()
+    print(f"policy v{d['from_version']} -> v{d['to_version']}: {d['summary']['total']} change(s)"
+          + (f"; LOOSENS {', '.join(d['summary']['loosened'])}" if d['summary']['loosened'] else ""))
+    print(d["text"])
+    return 0
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     import uvicorn
     from .api.app import create_app
@@ -91,6 +102,13 @@ def main(argv: list[str] | None = None) -> int:
         else:
             sp.add_argument("--format", default="json", choices=["json", "csv"])
         sp.set_defaults(fn=fn)
+
+    pd = sub.add_parser("policy-diff", help="show what a policy version changes against the previous, the active, or a given version")
+    pd.add_argument("version", type=int)
+    pd.add_argument("--against", help="a version number, 'active' or 'previous' (default)")
+    pd.add_argument("--url", default=os.environ.get("IG_URL", "http://localhost:8080"))
+    pd.add_argument("--api-key")
+    pd.set_defaults(fn=cmd_policy_diff)
 
     sv = sub.add_parser("serve")
     sv.add_argument("--host", default="0.0.0.0")

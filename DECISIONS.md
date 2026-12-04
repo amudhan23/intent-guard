@@ -115,3 +115,36 @@ is cheap to reverse; none changes the API shape.
     no multi-tenant switcher.
 32. **The TypeScript SDK has no runtime dependencies** (global `fetch`, `node:fs` for the
     journal) and targets Node 18+; the browser build is left for a partner that needs it.
+
+## v2
+
+33. **Which v2 items were built, and why.** Passkey-signed approvals and counterparty/tenant
+    budgets pay off whichever partner signs: the first makes the audit claim true for *who
+    approved* (the differentiator against GrayPass), the second is the first thing an ad-spend
+    or multi-brand team asks for. Trading semantics were held because net exposure, drawdown
+    and sell handling should be defined with AnyAlpha or Volaren at the table rather than
+    guessed; the rails work (EVM adapter, anchoring, proxy) was held for the same reason.
+34. **Trust model of passkey approvals.** The export carries registered keys, which still come
+    from IntentGuard's database. Independence from the vendor comes from the customer keeping
+    the `passkey.registered` webhook payloads (or the fingerprint shown at registration); the
+    verifier accepts a trusted-keys map and flags a credential that is not in it. Putting the
+    keys into the signed policy was considered and rejected for v2: registration would then
+    need a policy publish, which is the wrong ceremony for "add my laptop".
+35. **The passkey challenge is derived from the resolution content** (type, tenant, approval,
+    decision, approver, resolution, exception, nonce), not random. That is what lets an offline
+    verifier recompute it; the server-issued nonce, recorded in the receipt, keeps each ceremony
+    fresh, and a challenge is single-use and expires after five minutes. An assertion whose
+    content differs from the submitted resolution (sign "deny", submit "approve") is rejected.
+36. **WebAuthn verification uses py_webauthn on the server and `cryptography` in the offline
+    verifier.** Two implementations of the same check were accepted so the CLI stays free of
+    the server's dependencies; the test suite runs both against the same assertions, including
+    ones a real Chromium virtual authenticator produced.
+37. **A tenant budget serializes the tenant.** The tenant row lock moves to before evaluation
+    only when `tenant_budgets` is configured; without it the lock order and throughput are as
+    in v1. Tenant budgets require one time zone across agents, enforced at policy load.
+38. **Named counterparty limits win over the general cap; exact names win over globs.** A
+    counterparty window consumes from the same ledger entries as the agent windows, so refunds,
+    releases and late reports move it the same way.
+39. **Policy "loosening" is a heuristic** (raised or removed limits, wider allow lists, shorter
+    deny lists, on_exceed to hold, scorer off). It is there to make a reviewer look, not to
+    block a publish; a publish that loosens still succeeds.
